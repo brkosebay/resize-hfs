@@ -610,3 +610,42 @@ a read-only open of `/dev/disk0`. The opener failed before the first
 metadata read, and the host retrieved the failure record over paired USB.
 This account completed mounted-volume inspection but could not collect
 the physical header pair.
+
+## Restored P105 native CLI resize
+
+On 27 November 2026, the standalone signed ARMv7 CLI ran on a freshly restored
+64 GB iPad mini Wi-Fi (iPad2,5, iOS 9.3.5 build 13G36). The Mac staged the
+executable through the iPad's existing USB OpenSSH connection, retrieved it
+over SFTP for a full SHA-256 check, and executed it at its installed path.
+The native HFS driver completed one mounted Data resize with kernel errno 0.
+
+| Measurement | Before | Verified after |
+| --- | ---: | ---: |
+| System filesystem and its provider | 2,716,160,000 B | 2,716,160,000 B |
+| Data HFSX filesystem | 60,701,716,480 B | 42,949,672,960 B |
+| Data LwVM partition | 60,701,716,480 B | 60,701,716,480 B |
+| Bytes inside Data beyond HFSX | 0 B | 17,752,043,520 B |
+| Largest free run eligible for a new Orchard root | 0 B | 0 B |
+
+The initial block-device open of mounted Data returned `EBUSY` during plan
+review. The corrected build opened its raw character counterpart read-only,
+matching its device number with the block node and the mounted Data filesystem.
+The helper compared the visible partition capacity and both physical LwVM copies,
+then checked HFSX at the primary, filesystem-end and provider-end offsets.
+The Mac's Swift CLI independently validated the copies, ownership map and
+geometry. Native mounted readback and both alternate headers reported
+10,485,760 blocks of 4,096 bytes after the call.
+
+The host preimage and both post-resize LwVM copies matched byte for byte.
+Orchard's independent Python parser found the same System and Data entries
+and the same six already-free 64 MiB chunks starting at chunk 947.
+The resize released zero chunks. The planner projects a 271-chunk
+18,186,502,144-byte run if a later partition operation releases the tail.
+
+The checked, persistent file in this run was the installed CLI itself.
+Its SHA-256 before and after was
+`94c2dd8328049ad229154756e867cfb0548b6237025d8340a409656111b8468e`.
+The post-resize plan marked a second apply unavailable. The private host receipts and
+raw extracts stay outside Git. Unmounted fsck and post-reboot verification
+on this restore, protected-file relocation on this run, and native LwVM
+release remain separate qualification work. [Exact tested executable](../device/ios9/qualified/resize-hfs)

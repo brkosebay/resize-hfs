@@ -15,6 +15,34 @@ modeled on Resize APFS. Its first milestone is read-only inspection and plan rev
 The November 2026 handover records the last verified iPad layout, the tested
 ARMv7 reader and how to resume after restoring the device. [P105 handover](docs/p105-handover.md)
 
+## Run the CLI on a restored iPad mini
+
+The native CLI runs on the 64 GB Wi-Fi iPad mini 1 with iOS 9.3.5 (13G36).
+On a Mac with Xcode, connect the test iPad by USB and use its existing root
+OpenSSH login. From this checkout, build both executables and prepare the iPad.
+
+~~~sh
+swift build --product resize-hfs
+sh device/ios9/build-data.sh
+python3 host/ipad.py prepare
+~~~
+
+The installer copies the signed ARMv7 executable over SFTP, checks its SHA-256
+by reading it back, runs it on the iPad, and installs it at
+`/private/var/root/resize-hfs`. The iPad measures its mounted volumes. The Mac
+checks the collected headers independently and saves the reviewed plan.
+This route uses Python 3.9+, macOS OpenSSH and the USB service built into macOS.
+
+The write command supports the previously measured Data filesystem transition
+from 60,701,716,480 bytes to 40 GiB on a designated restore-test device.
+On 27 November 2026 this CLI completed the transition on the freshly restored
+iPad. Independent header reads confirmed the smaller filesystem and byte-identical
+LwVM tables. [Restored-device test](docs/validation.md#restored-p105-native-cli-resize)
+
+Apply requires the plan ID from this iPad. Its Data partition retains its
+original capacity. Physical LwVM release for Orchard is a later operation.
+See [iPad commands, verification and recovery](device/ios9/README.md#native-data-filesystem-cli).
+
 ## Inspect and plan a P105 Data resize
 
 From a Mac or Linux host with Swift 5.9 or later and libimobiledevice on

@@ -1,5 +1,11 @@
 # P105 handover before restore
 
+The archived handover below covers the device before its restore. The
+[native CLI instructions](../device/ios9/README.md#native-data-filesystem-cli)
+describe the current SSH/SFTP workflow for the restored iPad. The
+[27 November test](validation.md#restored-p105-native-cli-resize) completed
+the mounted filesystem shrink. Data's LwVM tail is the next storage milestone.
+
 Device work stopped on 26 November 2026 at the owner's request. The read-only
 CLI and the on-device mounted-volume reader worked on the 64 GB iPad mini
 Wi-Fi. The next hardware task is to capture both physical LwVM headers on

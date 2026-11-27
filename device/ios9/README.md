@@ -1,4 +1,54 @@
-# iOS 9 device readers
+# iOS 9 device CLI and readers
+
+## Native Data filesystem CLI
+
+`python3 host/ipad.py prepare` installs the signed CLI and saves a plan for a
+64 GB iPad2,5 on 13G36. Build the two binaries first using the commands in the
+[project README](../../README.md#run-the-cli-on-a-restored-ipad-mini).
+The Mac asks OpenSSH to use the cable and allows the legacy RSA host-key
+algorithm for this iPad connection. SSH prompts for the root password.
+The SFTP installation works on a fresh setup that lacks shell utilities
+such as `id`. The helper and operation journal live on Data.
+
+The installer prefers the local signed build. When that build is absent it
+checks the digest of the [archived ARMv7 CLI](qualified/resize-hfs) and
+installs the exact 54,432-byte executable verified on the restored P105.
+Its SHA-256 is `94c2dd8328049ad229154756e867cfb0548b6237025d8340a409656111b8468e`.
+
+| Mac command from the checkout | Result |
+| --- | --- |
+| `python3 host/ipad.py test-resize` | Installs the current build, prints the checked plan and asks for the target size before applying it. Press Return at the prompt to finish after inspection. |
+| `python3 host/ipad.py inspect` | Reports mounted System and Data block counts, free bytes and provider sizes. |
+| `python3 host/ipad.py plan` | Captures both LwVM headers and three HFSX headers. The Swift CLI checks the capture and the Mac recomputes the native plan ID. |
+| `python3 host/ipad.py apply PLAN_ID` | Saves the preimage, executable digest and intent on the Mac. The iPad checks the plan again and issues one mounted Data resize. A fresh process on the iPad and the Mac verify the result. |
+| `python3 host/ipad.py status` | Reads the durable operation record on the iPad. |
+| `python3 host/ipad.py verify PLAN_ID` | Rereads mounted Data, its primary and alternate headers, and both LwVM copies. When the host intent is available it compares the preimages and rechecks the installed file's full SHA-256. |
+
+Run the live write on an unlocked restore-test iPad with the passcode off
+to reproduce the measured file-protection conditions. The native plan checks
+the original System and Data geometry, the two HFS descriptors, complete
+chunk ownership, and current HFSX geometry. Its ID binds the requested
+transition to the LwVM header and the Data creation date and volume ID.
+The mounted Data block node can return `EBUSY` on a restored iPad. The
+reader opens its raw character counterpart read-only, checks the device
+number against the block node and mounted filesystem, and queries its
+capacity before reading aligned header windows.
+Mounted free space supplies a necessary capacity check. File relocatability
+is decided by the running HFS driver.
+
+The worker uses an already-open directory on the Data mount for the resize.
+It creates the root-owned journal exclusively and syncs it and its directory
+before the kernel call. The worker opens a separate session so it can finish
+if the SSH client disappears. Repeated submissions read the existing result.
+After a disconnect, use `status` followed by `verify` with the original ID.
+An incomplete journal or kernel error needs fresh readback. Preserve the
+journal and the Mac's owner-private captures under `.local/p105/`.
+
+The mounted verification checks filesystem size and identity. A complete
+offline filesystem check requires Data to be unmounted in recovery.
+The installed CLI exposes `inspect`, `plan --data-size 40GiB`, `apply PLAN_ID`,
+`status` and `verify PLAN_ID` in an iPad terminal. The binary `headers`
+subcommand emits five bounded extracts for the host planner.
 
 ## Capture the headers for a live layout plan
 

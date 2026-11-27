@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -36,15 +38,24 @@ class TerminalCaptureTests(unittest.TestCase):
                                   ("sysctl", "identity-before.txt")]:
             (self.root / filename).write_bytes(self.expected[filename])
             self.command(command, f'cat "{self.root / filename}"')
-        self.command("stat", f"""
-            case "$2" in
-                %z) wc -c < "$3" | tr -d '[:space:]';;
-                %Hp:%Hr:%Lr)
-                    if [ /dev/fd/0 -ef "{self.nodes}/disk7" ]; then echo 6:6:0
-                    elif [ /dev/fd/0 -ef "{self.nodes}/disk7s1s2" ]; then echo 6:6:3
-                    else exit 1; fi;;
-                *) exit 1;;
-            esac""")
+        # Darwin /dev/fd/0 can stat as a devfs entry. The real BSD stat fstats stdin.
+        stat_mock = """
+import os, sys
+from pathlib import Path
+root, args = Path(sys.argv[1]), sys.argv[2:]
+if args[:2] == ['-f', '%z']:
+    print(os.stat(args[2]).st_size)
+elif args == ['-f', '%Hp:%Hr:%Lr']:
+    for name, number in [('disk7', '6:6:0'), ('disk7s1s2', '6:6:3')]:
+        if os.path.samestat(os.fstat(0), (root / name).stat()):
+            print(number)
+            break
+    else:
+        sys.exit(1)
+else:
+    sys.exit(1)
+"""
+        self.command("stat", "exec " + shlex.join([sys.executable, "-c", stat_mock, str(self.nodes)]) + ' "$@"')
         with (self.nodes / "disk7").open("wb") as whole:
             whole.write(self.expected["lwvm-primary.bin"])
             whole.seek(64 * 1024 * 1024 - 4096)

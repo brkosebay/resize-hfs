@@ -34,8 +34,9 @@ The GPL projects [danzatt/hfs_resize](https://github.com/danzatt/hfs_resize)
 and [openiBoot](https://github.com/iDroid-Project/openiBoot) remain research
 references. Their implementations are outside this source tree. OrchardLinux's
 [MIT-licensed resize-apfs](https://github.com/OrchardLinux/resize-apfs) provided
-an example of separating core code, commands and tests; APFS implementation
-code was not imported.
+an example of separating core code, commands and tests. The native HFS CLI's
+USB SSH transport uses an adaptation of that project's MIT-licensed
+`scripts/usbmux.py`. The attribution is in the repository NOTICE.
 
 ## Fixture model boundary
 

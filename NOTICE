@@ -9,3 +9,7 @@ Apple's HFS source is an APSL-2.0 research reference. danzatt/hfs_resize
 and openiBoot are GPL research references. Their implementations and Apple
 firmware are not included in this repository. Source notes record the
 boundaries of the imported Swift fixtures and their assumptions.
+
+host/usbmux.py is adapted from OrchardLinux/resize-apfs, scripts/usbmux.py.
+Copyright (c) 2026 Resize APFS contributors. Distributed under the MIT
+permission notice and warranty disclaimer in LICENSE.

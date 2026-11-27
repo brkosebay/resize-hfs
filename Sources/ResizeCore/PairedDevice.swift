@@ -152,10 +152,8 @@ private enum USBTool {
         let writer = output.fileHandleForWriting.fileDescriptor
         #if canImport(Darwin)
         var actions: posix_spawn_file_actions_t?
-        let environment = _NSGetEnviron().pointee
         #else
         var actions = posix_spawn_file_actions_t()
-        let environment = environ
         #endif
         guard posix_spawn_file_actions_init(&actions) == 0 else { throw DeviceError("Failed to prepare USB tool.") }
         defer { posix_spawn_file_actions_destroy(&actions) }
@@ -177,7 +175,7 @@ private enum USBTool {
            FileManager.default.isExecutableFile(atPath: companion.path) {
             executable = companion.path
         }
-        let result = posix_spawnp(&child, executable, &actions, nil, &argv, environment)
+        let result = posix_spawnp(&child, executable, &actions, nil, &argv, environ)
         guard result != ENOENT else { throw DeviceError("Install libimobiledevice so \(tool) is available on PATH.") }
         guard result == 0 else { throw DeviceError("Could not start \(tool).") }
         output.fileHandleForWriting.closeFile()

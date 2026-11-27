@@ -37,6 +37,13 @@ MOUNTED_IMPORTS = {
     '___stderrp', '_fprintf', '_fputs', '_memchr', '_memcpy', '_printf', '_puts', '_strcmp', '_strncmp',
 }
 MOUNTED_COMPILER_IMPORTS = {'___stack_chk_fail', '___stack_chk_guard', '_memset'}
+DATA_IMPORTS = MOUNTED_IMPORTS | {
+    '_CC_SHA256', '___error', '___stdoutp', '_close', '_ffsctl', '_fstat', '_fstatfs', '_fsync',
+    '_geteuid', '_ioctl', '_lstat', '_memcmp', '_open', '_openat', '_perror', '_posix_spawn_file_actions_addclose',
+    '_posix_spawn_file_actions_addopen', '_posix_spawn_file_actions_destroy', '_posix_spawn_file_actions_init',
+    '_posix_spawnp', '_pread', '_setsid', '_signal', '_strlen', '_strspn', '_strtol',
+    '_waitpid', '_write',
+}
 MAX_BYTES = 2 * 1024 * 1024
 
 
@@ -127,7 +134,7 @@ def run_tool(tool, *arguments):
         raise AuditError(tool + ' inspection failed') from error
 
 
-def audit_binary(path, runner=run_tool, mounted=False):
+def audit_binary(path, runner=run_tool, mounted=False, data_cli=False):
     path = Path(path).absolute()
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -138,15 +145,19 @@ def audit_binary(path, runner=run_tool, mounted=False):
             data = binary.read(MAX_BYTES + 1)
         require(len(data) == before.st_size, 'Helper size changed during read')
         cpu = header(data)
-        loaded = load_commands(runner('otool', '-l', path), MOUNTED_LIBRARIES if mounted else EXPECTED_LIBRARIES)
+        loaded = load_commands(runner('otool', '-l', path), MOUNTED_LIBRARIES if mounted or data_cli else EXPECTED_LIBRARIES)
         require(cpu['load_command_count'] == loaded.pop('load_command_count'),
                 'Mach-O header and otool command counts differ')
         undefined = runner('nm', '-u', '-j', path)
-        names = (imports(undefined, MOUNTED_IMPORTS, MOUNTED_COMPILER_IMPORTS | OPTIONAL_LINKER_IMPORTS)
-                 if mounted else imports(undefined))
+        if data_cli or mounted:
+            names = imports(undefined, DATA_IMPORTS if data_cli else MOUNTED_IMPORTS,
+                            MOUNTED_COMPILER_IMPORTS | OPTIONAL_LINKER_IMPORTS)
+        else:
+            names = imports(undefined)
         require(metadata(before) == metadata(os.fstat(fd)) == metadata(path.lstat()),
                 'Helper identity changed during inspection')
-        return {'schema': 1, 'kind': 'ios9-mounted-helper-binary-audit' if mounted else 'ios9-passive-helper-binary-audit',
+        kind = 'data-cli' if data_cli else ('mounted-helper' if mounted else 'passive-helper')
+        return {'schema': 1, 'kind': f'ios9-{kind}-binary-audit',
                 'binary_file': path.name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
                 'architecture': 'armv7', **cpu, **loaded, 'imports': names,
                 'linker_imports': sorted(set(names) & OPTIONAL_LINKER_IMPORTS),
@@ -158,11 +169,13 @@ def audit_binary(path, runner=run_tool, mounted=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mounted', action='store_true', help='audit the separate mounted geometry reader')
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument('--mounted', action='store_true', help='audit the separate mounted geometry reader')
+    profiles.add_argument('--data-cli', action='store_true', help='audit the native Data filesystem CLI')
     parser.add_argument('binary', type=Path)
     args = parser.parse_args(argv)
     try:
-        result = audit_binary(args.binary, mounted=args.mounted)
+        result = audit_binary(args.binary, mounted=args.mounted, data_cli=args.data_cli)
     except (AuditError, OSError) as error:
         print('Binary audit failed: ' + str(error), file=sys.stderr)
         return 1

@@ -50,11 +50,7 @@ static void print_volume(const struct mounted_volume *volume) {
            volume->free_blocks * block, (unsigned long long)volume->provider_bytes);
 }
 
-int main(int argc, char **argv) {
-    if (argc != 2 || strcmp(argv[1], "inspect")) {
-        fputs("Usage: resize-hfs-device inspect\n", stderr);
-        return 2;
-    }
+int inspect_mounted(void) {
     char model[64], build[64];
     if (!read_sysctl_string("hw.machine", model, sizeof(model)) ||
         !read_sysctl_string("kern.osversion", build, sizeof(build)) ||
@@ -91,3 +87,11 @@ int main(int argc, char **argv) {
     puts("}");
     return 0;
 }
+
+#ifndef RESIZE_HFS_DATA_CLI
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "inspect")) return inspect_mounted();
+    fputs("Usage: resize-hfs-device inspect\n", stderr);
+    return 2;
+}
+#endif
