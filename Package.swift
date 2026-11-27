@@ -6,6 +6,7 @@ let package = Package(
     name: "ResizeHFS",
     products: [
         .library(name: "ResizeCore", targets: ["ResizeCore"]),
+        .executable(name: "resize-hfs", targets: ["ResizeHFSCLI"]),
         .executable(name: "resize-inspect", targets: ["ResizeInspect"]),
         .executable(name: "inspect-hfs-image", targets: ["HFSImageInspect"]),
         .executable(name: "inspect-gpt-header", targets: ["GPTHeaderInspect"]),
@@ -14,6 +15,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "ResizeCore"),
+        .executableTarget(name: "ResizeHFSCLI", dependencies: ["ResizeCore"]),
         .executableTarget(name: "ResizeInspect", dependencies: ["ResizeCore"]),
         .executableTarget(name: "HFSImageInspect", dependencies: ["ResizeCore"]),
         .executableTarget(name: "GPTHeaderInspect", dependencies: ["ResizeCore"]),

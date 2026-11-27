@@ -564,3 +564,49 @@ A final bounded read exported the retained 4,096-byte preflight ticket and
 6,643-byte resize journal. Both matched their complete pre-reboot hashes.
 The ticket remains consumed. These saved records describe the completed
 operation and preserve its evidence across the recovery boot.
+
+## P105 paired USB inspection on 26 November 2026
+
+`resize-hfs inspect --device` and `resize-hfs plan --device --data-size 40GiB`
+ran on the paired iPad mini Wi-Fi, model P105AP, running iOS 9.3.5 build
+13G36. The optional IOMedia companion measured a 64,000,000,000-byte whole
+disk with 4,096-byte blocks. The iOS storage service reported a Data capacity
+of 42,949,672,960 bytes. The paired AFC service independently reported
+42,949,672,960 total bytes and a 4,096-byte block size for the filesystem
+containing `/var/mobile/Media`. Both read-only CLI commands obtained this
+measurement through USB pairing. The diagnostics relay returned these named
+providers.
+
+| Partition | Name | Published size in bytes |
+| ---: | --- | ---: |
+| 1 | System | 2,716,160,000 |
+| 2 | Data | 42,949,672,960 |
+| 3 | Linux | 17,752,043,520 |
+
+The plan reported `provider_at_target` for 40 GiB. The earlier 4 November
+test captured the filesystem-only shrink while Data still owned the tail.
+On 26 November the registry published that space as Linux. Determining the
+current physical chunk map and free runs requires both LwVM header copies.
+Subtracting the three published provider sizes from the 64,000,000,000-byte
+medium gives an upper bound of 582,123,520 bytes for a new partition if the
+current headers agree and all three providers are retained. This falls below
+Orchard's 8 GiB minimum for a new root.
+The paired USB commands read the storage service and registry and issued
+zero filesystem resize or partition update requests.
+
+The owner then launched the signed ARMv7 `resize-hfs-device inspect` reader
+in MTerminal. The host retrieved its version 1 `mounted_geometry` report
+over paired USB and compared it with a fresh 40 GiB plan. The reader used
+`statfs` on each mounted volume and looked up its backing size in IOKit.
+System (`disk0s1s1`) measured 2,716,160,000 bytes for both filesystem and
+provider. Data (`disk0s1s2`) measured 42,949,672,960 bytes for both. Each
+mount reported 4,096-byte blocks. Both BSD names and sizes agreed with the
+host observation, and Data's filesystem capacity and block size agreed with
+AFC. The signed executable's SHA-256 was
+`f32d4d7f8bd998d88c38106c864976ac847d1437c2efd28af915a77e85bfee9a`.
+
+A subsequent MTerminal run under the ordinary terminal account attempted
+a read-only open of `/dev/disk0`. The opener failed before the first
+metadata read, and the host retrieved the failure record over paired USB.
+This account completed mounted-volume inspection but could not collect
+the physical header pair.

@@ -1,0 +1,19 @@
+# Only the synthetic header extracts in these examples.
+!p105-40gib/hfs-primary.bin
+!p105-40gib/hfs-alternate.bin
+!p105-40gib/lwvm-primary.bin
+!p105-40gib/lwvm-backup.bin
+!p105-40gib/lwvm-before-primary.bin
+!p105-40gib/lwvm-before-backup.bin
+!p105-released/hfs-primary.bin
+!p105-released/hfs-alternate.bin
+!p105-released/lwvm-primary.bin
+!p105-released/lwvm-backup.bin
+!p105-released/lwvm-before-primary.bin
+!p105-released/lwvm-before-backup.bin
+!p105-allocated/hfs-primary.bin
+!p105-allocated/hfs-alternate.bin
+!p105-allocated/lwvm-primary.bin
+!p105-allocated/lwvm-backup.bin
+!p105-allocated/lwvm-before-primary.bin
+!p105-allocated/lwvm-before-backup.bin

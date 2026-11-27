@@ -1,4 +1,141 @@
-# Passive iOS 9 capability probe
+# iOS 9 device readers
+
+## Capture the headers for a live layout plan
+
+On iPad2,5 build 13G36, the host can collect the header extracts through an
+existing SSH login. This works with an OpenSSH alias for USB forwarding or
+a trusted network connection. It uses the installed Darwin utilities
+`sysctl`, `df`, `ioreg`, BSD `stat` and `dd`. The login must be able to read
+the mounted media's block devices. OpenSSH uses the owner's known host key
+and an existing key login or authenticated multiplexed connection.
+
+```sh
+swift build --product resize-hfs
+capture_dir=$(python3 device/ios9/capture_headers.py \
+  --ssh-host my-ipad --output-parent "$HOME" --resize-hfs .build/debug/resize-hfs) &&
+  .build/debug/resize-hfs plan --fixture "$capture_dir" --data-size 40GiB
+```
+
+`--ssh-config FILE` selects an OpenSSH configuration and `--port PORT` selects
+the forwarded port. The capture checks the mount names and filesystem sizes
+against the registry's media ancestry, partition IDs, UUIDs and virtual
+ranges. A block read checks the open descriptor's type and major/minor
+numbers and copies one 4 KiB block. Both physical LwVM copies bracket the
+HFS samples. The primary HFS header, filesystem-end alternate and provider-end
+alternate must agree on identity and geometry. When the two ends coincide,
+one sample covers both. At most eight blocks (32 KiB) are read.
+[Darwin file-descriptor stat](https://github.com/apple-oss-distributions/file_cmds/blob/main/stat/stat.1) ·
+[Darwin dd input positioning](https://github.com/apple-oss-distributions/file_cmds/blob/main/dd/position.c)
+
+The host checks the saved headers with the `resize-hfs` CLI and prints a
+private directory containing the extracts and a `capture.json` record.
+A single capture measures current ownership. A compatible earlier pair is
+needed to establish newly released bytes. Filesystem health and the
+revision-1 virtual GPT tables require separate checks.
+
+### Import a local iPad terminal capture
+
+This capture supports the 64 GB P105 with both mounted Data and its provider
+at 40 GiB. From the repository root, use the paired device's `IPAD_UDID` to
+stage a fresh request in its Media share. Run the command printed by the
+last line in MTerminal on the iPad.
+
+```sh
+request_nonce=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+request_dir="resize-hfs-$request_nonce"
+afcclient -u "$IPAD_UDID" mkdir "$request_dir"
+afcclient -u "$IPAD_UDID" put device/ios9/capture-terminal.sh "$request_dir/capture.sh"
+printf 'sh /var/mobile/Media/%s/capture.sh\n' "$request_dir"
+```
+
+The terminal account needs read access to the disk and Data block devices.
+A refused open is recorded in `result/status.txt`. After the iPad reports a
+completed capture, retrieve the result in the same host shell and run the
+plan on the validated extracts.
+
+```sh
+private_dir=$(mktemp -d)
+afcclient -u "$IPAD_UDID" get -r "$request_dir/result" "$private_dir/result"
+chmod 700 "$private_dir/result"
+capture_dir=$(python3 -B device/ios9/capture_headers.py \
+  --terminal-capture "$private_dir/result" --nonce "$request_nonce" \
+  --output-parent "$private_dir" --resize-hfs .build/debug/resize-hfs) &&
+  .build/debug/resize-hfs plan --fixture "$capture_dir" --data-size 40GiB
+```
+
+The importer checks the completion marker, request nonce and model/build.
+It matches the opened block descriptors to both mounted provider observations
+and checks stable LwVM and HFS geometry. The Swift inspector validates the
+headers before the importer publishes a private fixture. The staged registry
+archives contain device-specific identifiers and stay in the private input
+directory. The fixture records the import time and contains the five header
+extracts plus `capture.json`.
+
+## Mounted System and Data geometry
+
+`resize-hfs-device inspect` reports the running device model and OS build,
+then measures the HFS mounts at `/` and `/private/var`. For each mount the
+JSON includes the current BSD name, filesystem block size, total bytes, free
+bytes and backing provider bytes. `statfs` supplies the mount source and block
+counts. The reader looks up that source in IOKit and reads the IOMedia
+`Size` property as a 64-bit integer. It samples both mounts twice, comparing
+filesystem IDs, registry entry IDs, provider sizes and filesystem geometry.
+Free space comes from the second sample. [Darwin statfs fields](https://github.com/apple-oss-distributions/xnu/blob/xnu-3248.60.10/bsd/sys/mount.h) · [IOKit BSD name matching](https://github.com/apple-oss-distributions/IOKitUser/blob/main/IOKitLib.h)
+
+Build the unsigned ARMv7 executable with an iPhoneOS SDK on macOS.
+
+```sh
+/bin/sh device/ios9/build-mounted.sh
+python3 -m unittest discover -s device/ios9 -v
+```
+
+The build writes `device/ios9/.build/resize-hfs-device` and a static
+Mach-O audit. Run the signed reader in an existing authorized shell on a
+booted iPad with both volumes mounted.
+
+```sh
+./resize-hfs-device inspect
+```
+
+A successful result has `schemaVersion` 1 and scope `mounted_geometry`.
+An inaccessible provider, unexpected mount, or changing layout returns a
+nonzero exit status with a diagnostic on stderr. The report covers mounted
+geometry. Calculating Orchard's free run still requires both physical LwVM
+headers and their allocation map.
+
+### Run from MTerminal over paired USB
+
+On a booted iPad with MTerminal already installed, the `mobile` user can
+launch the reader locally. Use a signed ARMv7 copy that the device's existing
+code-signing policy permits. The build above produces the unsigned input.
+
+From the repository root on the paired host, set `IPAD_UDID` to the target
+device's identifier. Transfer the archived, device-tested reader and launcher
+through the normal AFC Media service. Create `ResizeHFS` on the first transfer.
+
+```sh
+afcclient -u "$IPAD_UDID" mkdir ResizeHFS
+afcclient -u "$IPAD_UDID" put device/ios9/qualified/resize-hfs-device ResizeHFS/resize-hfs-device
+afcclient -u "$IPAD_UDID" put device/ios9/run-mounted.sh ResizeHFS/run
+```
+
+Open MTerminal on the iPad as `mobile` and run the following command.
+
+```sh
+sh ~/Media/ResizeHFS/run
+```
+
+The launcher sets the reader's owner-execute bit, runs `inspect`, displays
+its output and saves it to `mounted-result.txt` in the same directory.
+A successful run displays the mounted-geometry JSON. A failed reader run
+saves its diagnostic and returns its exit status. Retrieve the result on
+the paired host with the following command.
+
+```sh
+afcclient -u "$IPAD_UDID" get ResizeHFS/mounted-result.txt mounted-result.txt
+```
+
+## Passive capability probe
 
 This ARMv7 helper checks for `iPad2,5` and kernel build `13G36`, then reports
 fixed-path file categories and bounded, exact IORegistry class counts. Its

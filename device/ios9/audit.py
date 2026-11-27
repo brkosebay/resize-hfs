@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Audit the passive helper's Mach-O platform, libraries and import names.
+"""Audit an iOS 9 helper's Mach-O platform, libraries and import names.
 
 This audit reads the binary and invokes xcrun inspection tools. It does not
 execute the helper or establish its source semantics or runtime compatibility.
@@ -28,6 +28,15 @@ EXPECTED_IMPORTS = {
 }
 # Legacy linkers add this libSystem entry for their lazy symbol stubs.
 OPTIONAL_LINKER_IMPORTS = {'dyld_stub_binder'}
+MOUNTED_LIBRARIES = EXPECTED_LIBRARIES | {'/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'}
+MOUNTED_IMPORTS = {
+    '_CFGetTypeID', '_CFNumberGetTypeID', '_CFNumberGetValue', '_CFNumberIsFloatType',
+    '_CFRelease', '_CFStringCreateWithCString', '_IOBSDNameMatching', '_IOObjectConformsTo',
+    '_IOObjectRelease', '_IORegistryEntryCreateCFProperty', '_IORegistryEntryGetRegistryEntryID',
+    '_IOServiceGetMatchingService', '_statfs', '_sysctlbyname',
+    '___stderrp', '_fprintf', '_fputs', '_memchr', '_memcpy', '_printf', '_puts', '_strcmp', '_strncmp',
+}
+MOUNTED_COMPILER_IMPORTS = {'___stack_chk_fail', '___stack_chk_guard', '_memset'}
 MAX_BYTES = 2 * 1024 * 1024
 
 
@@ -62,7 +71,7 @@ def version(value):
     return parts + (0,) * (3 - len(parts))
 
 
-def load_commands(output):
+def load_commands(output, expected_libraries=EXPECTED_LIBRARIES):
     platform, libraries, sdk = [], [], None
     blocks = re.split(r'(?m)^Load command [0-9]+\s*\n', output)[1:]
     require(bool(blocks), 'otool reported no load commands')
@@ -91,21 +100,21 @@ def load_commands(output):
             require(name is not None, 'Loaded library name is missing')
             libraries.append(name[1])
     require(platform == [(9, 0, 0)], 'Expected exactly one iOS 9.0 minimum-version command')
-    require(len(libraries) == len(EXPECTED_LIBRARIES) and set(libraries) == EXPECTED_LIBRARIES,
-            'Linked libraries differ from the reviewed pair')
+    require(len(libraries) == len(expected_libraries) and set(libraries) == expected_libraries,
+            'Linked libraries differ from the reviewed set')
     return {'minimum_ios': '9.0', 'sdk': sdk, 'linked_libraries': sorted(libraries),
             'load_command_count': len(blocks)}
 
 
-def imports(output):
+def imports(output, expected=EXPECTED_IMPORTS, optional=OPTIONAL_LINKER_IMPORTS):
     names = output.splitlines()
     malformed = [name for name in names if name not in OPTIONAL_LINKER_IMPORTS and
                  re.fullmatch(r'_[A-Za-z0-9_.$]+', name) is None]
     require(not malformed, 'nm returned an unexpected import format: ' + repr(malformed[:3])[:400])
     require(len(names) == len(set(names)), 'Duplicate undefined import names')
-    extra = set(names) - EXPECTED_IMPORTS - OPTIONAL_LINKER_IMPORTS
+    extra = set(names) - expected - optional
     require(not extra, 'Unexpected imports: ' + ', '.join(sorted(extra)))
-    missing = EXPECTED_IMPORTS - set(names)
+    missing = expected - set(names)
     require(not missing, 'Expected metadata imports are missing: ' + ', '.join(sorted(missing)))
     return sorted(names)
 
@@ -118,7 +127,7 @@ def run_tool(tool, *arguments):
         raise AuditError(tool + ' inspection failed') from error
 
 
-def audit_binary(path, runner=run_tool):
+def audit_binary(path, runner=run_tool, mounted=False):
     path = Path(path).absolute()
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -129,13 +138,15 @@ def audit_binary(path, runner=run_tool):
             data = binary.read(MAX_BYTES + 1)
         require(len(data) == before.st_size, 'Helper size changed during read')
         cpu = header(data)
-        loaded = load_commands(runner('otool', '-l', path))
+        loaded = load_commands(runner('otool', '-l', path), MOUNTED_LIBRARIES if mounted else EXPECTED_LIBRARIES)
         require(cpu['load_command_count'] == loaded.pop('load_command_count'),
                 'Mach-O header and otool command counts differ')
-        names = imports(runner('nm', '-u', '-j', path))
+        undefined = runner('nm', '-u', '-j', path)
+        names = (imports(undefined, MOUNTED_IMPORTS, MOUNTED_COMPILER_IMPORTS | OPTIONAL_LINKER_IMPORTS)
+                 if mounted else imports(undefined))
         require(metadata(before) == metadata(os.fstat(fd)) == metadata(path.lstat()),
                 'Helper identity changed during inspection')
-        return {'schema': 1, 'kind': 'ios9-passive-helper-binary-audit',
+        return {'schema': 1, 'kind': 'ios9-mounted-helper-binary-audit' if mounted else 'ios9-passive-helper-binary-audit',
                 'binary_file': path.name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
                 'architecture': 'armv7', **cpu, **loaded, 'imports': names,
                 'linker_imports': sorted(set(names) & OPTIONAL_LINKER_IMPORTS),
@@ -147,10 +158,11 @@ def audit_binary(path, runner=run_tool):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mounted', action='store_true', help='audit the separate mounted geometry reader')
     parser.add_argument('binary', type=Path)
     args = parser.parse_args(argv)
     try:
-        result = audit_binary(args.binary)
+        result = audit_binary(args.binary, mounted=args.mounted)
     except (AuditError, OSError) as error:
         print('Binary audit failed: ' + str(error), file=sys.stderr)
         return 1
