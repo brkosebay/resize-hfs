@@ -83,3 +83,10 @@ placement beyond the proposed 40 GiB boundary and fresh-process verification.
 Its later physical relocation test remains open. Saved-code replay now
 confirms the pair writer's modeled failure branches, while the complete
 GPT/key-store commit path needs further work.
+
+The [proposed Data/Linux layout](p105-storage-proposal.md) now passes native
+saved-code conversion and independent map checks. Its Linux entry spans
+17,752,043,520 bytes after the proposed 40 GiB Data partition. Native RAM
+recovery has reached kernel and launchd startup; the initial USB job failed
+its runtime setup. Root-device binding and USB startup checks are being
+corrected before closed-volume access can qualify.

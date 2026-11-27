@@ -96,3 +96,8 @@ Their physical relocation and the LwVM commit path remain under qualification.
 The P105 [key-store ordering fixture](docs/lwvm-update-recovery.md#key-store-ordering-fixture)
 adds twelve host tests for failures before header I/O and recovery after a
 key-store change. It uses invented keys with a declared crypto mock.
+
+A [P105 layout proposal](docs/p105-storage-proposal.md) passed saved-code
+conversion into a 40 GiB Data partition and a 17.75 GB Linux range, with
+independent header/map checks and nine host fault cases. Physical allocation
+remains under qualification.
