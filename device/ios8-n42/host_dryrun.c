@@ -89,6 +89,7 @@ int main(int argc, char **argv) {
     memcpy(s.h.provider_alternate, hfsend + 3072, 512);
     s.filesystem_bytes = (uint64_t)n42_be32(s.h.hfs + 44) * N42_BLOCK;
     s.free_bytes = (uint64_t)n42_be32(s.h.hfs + 48) * N42_BLOCK;
+    s.avail_bytes = s.free_bytes;   // no reserve information in a saved header
     s.provider_bytes = N42_DATA_BYTES;
     const char *why = NULL;
     enum n42_state st = n42_check(&s, 0, &why);

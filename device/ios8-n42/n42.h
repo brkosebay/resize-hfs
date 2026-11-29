@@ -33,6 +33,7 @@ struct n42_headers {
 struct n42_snapshot {
     struct n42_headers h;
     uint64_t filesystem_bytes, free_bytes, provider_bytes;
+    uint64_t avail_bytes;    // statfs f_bavail = hfs_freeblks(hfsmp, 1), the kernel ENOSPC test
 };
 
 // Layout states the helper accepts.
