@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MIT
+#ifndef RESIZE_HFS_N42_DEVICE_H
+#define RESIZE_HFS_N42_DEVICE_H
+
+#include "n42.h"
+
+struct n42_release_io {
+    int opened, staged, committed;
+    int open_errno, write_errno, commit_errno, close_errno;
+};
+
+int n42_open_data_mount(void);
+int n42_open_state_directory(void);
+int n42_media_size(const char *raw, uint32_t *block, uint64_t *count);
+int n42_read_lwvm_pair(unsigned char primary[N42_BLOCK], unsigned char backup[N42_BLOCK]);
+int n42_read_snapshot(int mount_fd, struct n42_snapshot *s);
+int n42_request_resize(int mount_fd, uint64_t target);
+int n42_read_gpt(unsigned char gpt[N42_GPT_BYTES]);
+int n42_probe_writer(int *open_errno);
+int n42_stage_release(const unsigned char rewrite[2 * N42_BLOCK], struct n42_release_io *io);
+
+#endif
