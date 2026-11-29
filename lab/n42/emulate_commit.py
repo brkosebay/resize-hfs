@@ -72,13 +72,17 @@ class Emu:
         self.log, self.writes, self.unmaps, self.driver_unmaps, self.stores = [], [], [], [], []
         self.fake = {}
         self.opts = {}
+        self.aes_ops, self.lockers = [], {}
         uc.hook_add(UC_HOOK_CODE, self._kernel, begin=KTEXT[0], end=KTEXT[1])
         uc.hook_add(UC_HOOK_CODE, self._iosf, begin=IOSF_TEXT[0], end=IOSF_TEXT[1])
         uc.hook_add(UC_HOOK_CODE, self._hooks, begin=HOOKS, end=HOOKS + HOOKS_SIZE)
         for name in ('crypto_ready', 'copy_key', 'has_effaceable', 'init_crypto', 'store_keys',
                      'write_header_to_media'):
             uc.hook_add(UC_HOOK_CODE, self._stub, begin=F[name], end=F[name])
+        self.real = set()                            # stubs to let run as shipped code
         uc.hook_add(UC_HOOK_MEM_UNMAPPED, self._unmapped)
+        for addr in EFF_THUNKS:
+            uc.hook_add(UC_HOOK_CODE, self._eff, begin=addr, end=addr)
 
     # --- image -----------------------------------------------------------------
     def _segments(self):
@@ -149,6 +153,8 @@ class Emu:
         raise Stop('unmapped access at 0x%x (pc 0x%x)' % (address, uc.reg_read(UC_ARM_REG_PC)))
 
     def _stub(self, uc, address, size, _):
+        if address in self.real:
+            return
         a = self.args(4)
         if address == F['crypto_ready']:
             self.ret(1)
@@ -166,6 +172,22 @@ class Emu:
             this, off_lo, off_hi, hdr = a
             self.writes.append((off_lo | off_hi << 32, self.rd(hdr, BLOCK)))
             self.ret(0 if self.opts.get('fail_write') == len(self.writes) else 1)
+
+    def _eff(self, uc, address, size, _):
+        a = self.args(5)
+        name = EFF_THUNKS[address]
+        if name == 'get':                            # (eff, tag, buf, &len, 0)
+            data = self.lockers.get(a[1])
+            if data is None:
+                self.ret(0xe00002f0)
+                return
+            n = min(len(data), self.r32(a[3]))
+            uc.mem_write(a[2], data[:n]); self.w32(a[3], n); self.ret(0)
+        elif name == 'space':                        # (eff, tag, &out)
+            self.w32(a[2], 0x3c0); self.ret(0)
+        elif name == 'set':                          # (eff, tag, buf, len, 0)
+            self.lockers[a[1]] = self.rd(a[2], a[3]); self.stores.append('locker 0x%08x %d bytes' % (a[1], a[3]))
+            self.ret(0)
 
     def _iosf(self, uc, address, size, _):
         if address == IOMEDIA_UNMAP:
@@ -188,6 +210,14 @@ class Emu:
             self.ret(self.driver)
         elif name == 'is_writable':
             self.ret(1)
+        elif name == 'aes':
+            # performOperation(this, srcMD, dstMD, len, iv, op, ...): a consistent,
+            # reversible stand-in for AES-CBC with key 0x89B (XOR, in place).
+            md, n = a[1], a[3]
+            buf = self.r32(md + 8)
+            self.uc.mem_write(buf, bytes(b ^ 0xa5 for b in self.rd(buf, n)))
+            self.aes_ops.append((self.args(6)[5], n))
+            self.ret(0)
         elif name == 'release':
             self.ret()
         else:
@@ -217,6 +247,24 @@ class Emu:
             self.ret(1)
         elif name in ('__ZNK8OSObject7releaseEv', '__ZNK8OSObject7releaseEi', '__ZNK15OSMetaClassBase7releaseEv'):
             self.ret(0)
+        elif name == '_cpx_alloc':
+            self.ret(self.alloc(0x40))               # key[32] @0, len @0x20, offset-IV @0x24
+        elif name == '_cpx_key':
+            self.ret(a[0])
+        elif name == '_cpx_key_len':
+            self.ret(self.r32(a[0] + 0x20))
+        elif name == '_cpx_set_key_len':
+            self.w32(a[0] + 0x20, a[1]); self.ret(0)
+        elif name == '_cpx_use_offset_for_iv':
+            self.ret(self.r32(a[0] + 0x24))
+        elif name == '_cpx_set_use_offset_for_iv':
+            self.w32(a[0] + 0x24, a[1]); self.ret(0)
+        elif name == '_cpx_free':
+            self.ret(0)
+        elif name == '__ZN18IOMemoryDescriptor11withAddressEPvm11IODirection':
+            md = self.vtable({0x14: 'release'})
+            self.w32(md + 8, a[0]); self.w32(md + 12, a[1])
+            self.ret(md)
         elif name == '__ZN24IOCPUInterruptController15enableInterruptEP9IOServicei':
             self.ret(0)                             # n42tool unmapguard's stub: movs r0,#0; bx lr
         elif name == '__ZNK9IOService10isInactiveEv':
@@ -283,6 +331,7 @@ class Emu:
 
 
 UNMAP_GUARD_STUB = 0x8032061c   # IOCPUInterruptController::enableInterrupt
+EFF_THUNKS = {0x80a6c07c: 'get', 0x80a6c0dc: 'space', 0x80a6c0ac: 'set'}   # AppleEffaceableStorage
 
 
 def run(kc, header, rewrite, expected=None, mutate=None, **opts):
@@ -337,7 +386,65 @@ def run(kc, header, rewrite, expected=None, mutate=None, **opts):
     return out
 
 
+def roundtrip(kc, header, rewrite):
+    """Store then load: the real _setEffaceableKeys during the commit, then the real
+    _loadPartitionKeys/_getEffaceableKeys on the rebuilt partitions."""
+    e = Emu(kc)
+    e.real = {F['crypto_ready'], F['copy_key'], F['store_keys']}
+    e.driver = e.vtable({0x364: 'driver_unmap'})
+    provider = e.vtable({0x364: (UNMAP_GUARD_STUB | 1), 0x1cc: 'get_provider', 0x394: 'is_writable'})
+    e.w32(provider + 0x68, MEDIA & 0xffffffff); e.w32(provider + 0x6c, MEDIA >> 32)
+    e.w32(provider + 0x70, 3); e.uc.mem_write(provider + 0x5d, b'\x01'); e.w32(provider + 0x7c, BLOCK)
+    L = e.alloc(0x200)
+    hdr = e.alloc(BLOCK, header)
+    e.w32(L + 0x58, hdr); e.w32(L + 0x5c, e.alloc(0x40)); e.w32(L + 0x70, provider)
+    for off, val in ((0x80, MEDIA & 0xffffffff), (0x84, MEDIA >> 32), (0x88, (MAX - FIRST) & 0xffffffff),
+                     (0x8c, (MAX - FIRST) >> 32), (0x90, CHUNKS), (0x94, BLOCK), (0x98, 12),
+                     (0x9c, CHUNK), (0xa0, 24), (0xe0, FIRST), (0xe8, MAX & 0xffffffff), (0xec, MAX >> 32)):
+        e.w32(L + off, val)
+    e.w32(L + 0x6c, e.vtable({0x348: 'aes'}))      # IOAESAccelerator
+    e.w32(L + 0x64, 1)                              # encrypting block device found
+    e.w32(L + 0x124, e.alloc(0x40))                 # AppleEffaceableStorage
+    e.uc.mem_write(L + 0x128, b'\x01')              # crypto initialised at boot
+    out = {'partitions_from_current_header': e.call(F['parts_from_config'], L)}
+    e.w32(L + 0x100, 2)
+    e.uc.mem_write(L + 0x129, b'\x00')              # keys loaded at boot
+    key = bytes(range(0x40, 0x60))                  # Data's live key (cpx of partition 2)
+    cpx = e.alloc(0x40, key + struct.pack('<II', 32, 0) + bytes(0x18))
+    data_part = e.r32(L + 0x108)
+    e.w32(data_part + 0x2c, cpx)
+    e.w32(L + 0xf0, e.alloc(0x5c, rewrite[:0x5c]))
+    e.w32(L + 0xf4, e.alloc(0x400, rewrite[BLOCK:BLOCK + 0x400]))
+    try:
+        out['commit_return'] = '0x%x' % e.call(F['lazy_repartition'], L)
+    except (Stop, UcError) as err:
+        out['commit_stopped'] = str(err)
+    out['lockout'] = e.rd(L + 0xf8, 1)[0]
+    out['stores'] = list(e.stores)
+    out['keys_needed_after_commit'] = e.rd(L + 0x129, 1)[0]
+    locker = e.lockers.get(0x4c77564d)
+    out['lwvm_locker_bytes'] = len(locker) if locker else 0
+    # The next Data I/O: LwVM_loadPartitionKeys on the new partition objects.
+    new_data = e.r32(L + 0x108)
+    out['new_data_partition_object_is_new'] = new_data != data_part
+    e.log.clear()
+    try:
+        out['load_return'] = e.call(F['crypto_ready'], L)
+    except (Stop, UcError) as err:
+        out['load_stopped'] = str(err)
+    got = e.r32(new_data + 0x2c)
+    out['loaded_key_matches'] = bool(got) and e.rd(got, 32) == key
+    out['loaded_key_len'] = e.r32(got + 0x20) if got else 0
+    out['aes_ops'] = e.aes_ops
+    out['log'] = e.log
+    return out
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == '--roundtrip':
+        print(json.dumps(roundtrip(sys.argv[2], open(sys.argv[3], 'rb').read()[:BLOCK],
+                                   open(sys.argv[4], 'rb').read()), indent=1))
+        return
     kc, header, rewrite = sys.argv[1], open(sys.argv[2], 'rb').read()[:BLOCK], open(sys.argv[3], 'rb').read()
     expected = open(sys.argv[4], 'rb').read() if len(sys.argv) > 4 else None
     cases = {'proposed': None}

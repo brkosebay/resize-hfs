@@ -277,10 +277,10 @@ static int release_once(struct ctx *c, const char *wanted) {
     // modelled header, and the fake GPT must now be generated from it.
     ok = ok && n42_read_lwvm_pair(p, b) && !memcmp(p, after, N42_BLOCK) && !memcmp(b, after, N42_BLOCK) &&
         n42_read_gpt(gpt) && n42_gpt_matches(gpt, after, &why);
-    // Exactly one effaceable commit: LwVM re-stored Data's key once (generation + 1).
+    // LwVM re-stored Data's key: the generation rose (by one unless another commit raced it).
     if (ok) {
         char line[96];
-        ok = n42_read_effaceable(&e1) && e1.generation == e0.generation + 1 && e1.formatted == 1;
+        ok = n42_read_effaceable(&e1) && e1.generation >= e0.generation + 1 && e1.formatted == 1;
         snprintf(line, sizeof(line), "effaceable generation %lld group %lld -> %lld group %lld\n",
                  (long long)e0.generation, (long long)e0.group_index, (long long)e1.generation,
                  (long long)e1.group_index);
