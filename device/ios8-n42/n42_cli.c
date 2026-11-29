@@ -19,7 +19,7 @@ static const char shrink_journal[] = ".resize-hfs-n42-shrink-v1";
 static const char release_journal[] = ".resize-hfs-n42-release-v1";
 static const char before_copy[] = ".resize-hfs-n42-lwvm-before.bin";
 static const char usage[] =
-    "resize-hfs-n42 inspect | headers | gpt | status | release-probe\n"
+    "resize-hfs-n42 inspect | headers | gpt | status | release-probe | effaceable\n"
     "               plan --data-size SIZE\n"
     "               shrink --data-size SIZE PLAN_ID | verify-shrink --data-size SIZE PLAN_ID\n"
     "               release-plan --data-size SIZE\n"
@@ -240,6 +240,11 @@ static int release_once(struct ctx *c, const char *wanted) {
     unsigned char gpt[N42_GPT_BYTES], rewrite[2 * N42_BLOCK], after[N42_BLOCK];
     unsigned char p[N42_BLOCK], b[N42_BLOCK];
     const char *why = NULL;
+    struct n42_effaceable e0, e1;
+    if (!n42_read_effaceable(&e0) || !n42_effaceable_safe(&e0, &why)) {
+        fprintf(stderr, "%s.\n", why ? why : "effaceable storage unreadable");
+        return 0;
+    }
     if (!n42_read_gpt(gpt) || !n42_gpt_matches(gpt, c->s.h.primary, &why) ||
         !n42_gpt_release(gpt, c->target, rewrite, &why) ||
         !n42_release_header(c->s.h.primary, c->target, after, &why)) {
@@ -272,6 +277,15 @@ static int release_once(struct ctx *c, const char *wanted) {
     // modelled header, and the fake GPT must now be generated from it.
     ok = ok && n42_read_lwvm_pair(p, b) && !memcmp(p, after, N42_BLOCK) && !memcmp(b, after, N42_BLOCK) &&
         n42_read_gpt(gpt) && n42_gpt_matches(gpt, after, &why);
+    // Exactly one effaceable commit: LwVM re-stored Data's key once (generation + 1).
+    if (ok) {
+        char line[96];
+        ok = n42_read_effaceable(&e1) && e1.generation == e0.generation + 1 && e1.formatted == 1;
+        snprintf(line, sizeof(line), "effaceable generation %lld group %lld -> %lld group %lld\n",
+                 (long long)e0.generation, (long long)e0.group_index, (long long)e1.generation,
+                 (long long)e1.group_index);
+        (void)record(fd, line);
+    }
     n42_close_release(wfd, &io);
     ok = ok && !io.close_errno && record(fd, "verified\n");
     if (close(fd)) ok = 0;
@@ -369,7 +383,7 @@ int main(int argc, char **argv, char **env) {
     int with_id = !strcmp(action, "shrink") || !strcmp(action, "release") || !strcmp(action, "verify-shrink") ||
         !strcmp(action, "verify-release") || worker;
     int plain = argc == 2 && (!strcmp(action, "headers") || !strcmp(action, "gpt") || !strcmp(action, "status") ||
-        !strcmp(action, "release-probe"));
+        !strcmp(action, "release-probe") || !strcmp(action, "effaceable"));
     int sized_only = argc == 4 && sized && (!strcmp(action, "plan") || !strcmp(action, "release-plan"));
     if (with_id) {
         if (argc != 5 || !sized || !valid_id(argv[4])) { fputs(usage, stderr); return 2; }
@@ -386,6 +400,19 @@ int main(int argc, char **argv, char **env) {
             write_all(STDOUT_FILENO, &s.h, sizeof(s.h)) && write_all(STDOUT_FILENO, gpt, sizeof(gpt));
     } else if (!strcmp(action, "gpt")) {
         ok = cmd_gpt(&c, 0);
+    } else if (!strcmp(action, "effaceable")) {
+        struct n42_effaceable e;
+        const char *why = NULL;
+        int found = n42_read_effaceable(&e);
+        ok = found && n42_effaceable_safe(&e, &why);
+        printf("{\"schemaVersion\":1,\"found\":%s,\"class\":\"%s\",\"groupCount\":%lld,\"unitsPerGroup\":%lld,"
+               "\"unitSize\":%lld,\"copiesPerUnit\":%lld,\"copySize\":%lld,\"capacity\":%lld,"
+               "\"generation\":%lld,\"groupIndex\":%lld,\"isFormatted\":%lld,\"disk0Class\":\"%s\","
+               "\"releaseSafe\":%s,\"reason\":\"%s\"}\n", found ? "true" : "false", e.class_name,
+               (long long)e.group_count, (long long)e.units_per_group, (long long)e.unit_size,
+               (long long)e.copies_per_unit, (long long)e.copy_size, (long long)e.capacity,
+               (long long)e.generation, (long long)e.group_index, (long long)e.formatted, e.disk0_class,
+               ok ? "true" : "false", why ? why : "");
     } else if (!strcmp(action, "release-probe")) {
         int e = 0;
         ok = n42_probe_writer(&e);
@@ -428,6 +455,10 @@ int main(int argc, char **argv, char **env) {
                         (c.state != N42_SHRUNK ? "Data is not in the shrunk layout." :
                          (!read_receipt(c.dir, shrink_journal, &rs) || strcmp(rs.state, "verified")) ?
                          "The shrink journal is not verified." : NULL);
+                    struct n42_effaceable e;
+                    const char *ewhy = NULL;
+                    if (!why && !is_shrink && (!n42_read_effaceable(&e) || !n42_effaceable_safe(&e, &ewhy)))
+                        why = ewhy ? ewhy : "effaceable storage unreadable";
                     if (why || strcmp(id, is_shrink ? c.shrink_id : c.release_id)) {
                         fprintf(stderr, "%s\n", why ? why : "The reviewed plan ID differs from the current device.");
                     } else {

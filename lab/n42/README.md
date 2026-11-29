@@ -16,3 +16,10 @@ venv/bin/python -I lab/n42/emulate_commit.py KERNELCACHE.bin CAPTURE/l0.bin \
 
 The kernelcache (decompressed Mach-O) and the device headers are private inputs;
 nothing from them is stored here.
+
+`emulate_effaceable.py KERNELCACHE.bin [GROUPS...]` runs the shipped
+AppleEffaceableStorage SetLocker/commit and copy validator against a modelled
+program-once NAND, cutting power (torn and clean) and failing I/O at every device
+mutation of an `LwVM` locker re-store, then applies the boot scan's
+highest-generation rule. It reports whether the `LwVM`, `BAG1` and `Dkey` lockers
+survive each case.

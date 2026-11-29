@@ -199,3 +199,68 @@ int n42_stage_release(const unsigned char rewrite[2 * N42_BLOCK], struct n42_rel
 void n42_close_release(int fd, struct n42_release_io *io) {
     if (fd >= 0 && close(fd)) io->close_errno = errno ? errno : EIO;
 }
+
+// --- AppleEffaceableStorage geometry and generation (registry, read-only) -------
+// 12H321 AppleEffaceableStorage (kext 0x80a69000) publishes GroupCount,
+// UnitsPerGroup, UnitSize, CopiesPerUnit, CopySize, Capacity at start (0x80a69df0)
+// and Generation, GroupIndex, IsFormatted after every commit (0x80a6b270).
+#include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach.h>
+CFMutableDictionaryRef IOServiceMatching(const char *);
+CFMutableDictionaryRef IOBSDNameMatching(mach_port_t, uint32_t, const char *);
+mach_port_t IOServiceGetMatchingService(mach_port_t, CFDictionaryRef);
+CFTypeRef IORegistryEntryCreateCFProperty(mach_port_t, CFStringRef, CFAllocatorRef, uint32_t);
+kern_return_t IOObjectGetClass(mach_port_t, char name[128]);
+kern_return_t IOObjectRelease(mach_port_t);
+
+static int64_t number_property(mach_port_t entry, const char *key) {
+    int64_t v = -1;
+    CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingASCII);
+    if (!k) return -1;
+    CFTypeRef p = IORegistryEntryCreateCFProperty(entry, k, NULL, 0);
+    CFRelease(k);
+    if (!p) return -1;
+    if (CFGetTypeID(p) == CFNumberGetTypeID()) {
+        if (!CFNumberGetValue(p, kCFNumberSInt64Type, &v)) v = -1;
+    } else if (CFGetTypeID(p) == CFBooleanGetTypeID()) {
+        v = CFBooleanGetValue(p) ? 1 : 0;
+    }
+    CFRelease(p);
+    return v;
+}
+
+int n42_read_effaceable(struct n42_effaceable *e) {
+    memset(e, 0, sizeof(*e));
+    mach_port_t s = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleEffaceableStorage"));
+    if (s) {
+        e->found = 1;
+        e->group_count = number_property(s, "GroupCount");
+        e->units_per_group = number_property(s, "UnitsPerGroup");
+        e->unit_size = number_property(s, "UnitSize");
+        e->copies_per_unit = number_property(s, "CopiesPerUnit");
+        e->copy_size = number_property(s, "CopySize");
+        e->capacity = number_property(s, "Capacity");
+        e->generation = number_property(s, "Generation");
+        e->group_index = number_property(s, "GroupIndex");
+        e->formatted = number_property(s, "IsFormatted");
+        if (IOObjectGetClass(s, e->class_name) != KERN_SUCCESS) e->class_name[0] = '\0';
+        IOObjectRelease(s);
+    }
+    mach_port_t d = IOServiceGetMatchingService(MACH_PORT_NULL, IOBSDNameMatching(MACH_PORT_NULL, 0, "disk0"));
+    if (d) {
+        if (IOObjectGetClass(d, e->disk0_class) != KERN_SUCCESS) e->disk0_class[0] = '\0';
+        IOObjectRelease(d);
+    }
+    return e->found;
+}
+
+int n42_effaceable_safe(const struct n42_effaceable *e, const char **why) {
+    const char *w = !e->found ? "AppleEffaceableStorage not found" :
+        e->formatted != 1 ? "effaceable storage is not formatted" :
+        e->group_count < 2 ? "effaceable storage has fewer than 2 groups: a commit would rewrite the live group" :
+        e->generation <= 0 || e->group_index < 0 || e->group_index >= e->group_count ?
+            "effaceable generation or group index unavailable" :
+        strcmp(e->disk0_class, "IOMedia") ? "disk0 is not a plain IOMedia" : NULL;
+    if (why) *why = w;
+    return !w;
+}

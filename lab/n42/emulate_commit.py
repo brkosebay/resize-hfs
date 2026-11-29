@@ -71,6 +71,7 @@ class Emu:
         self.brk = HEAP + 0x1000
         self.log, self.writes, self.unmaps, self.driver_unmaps, self.stores = [], [], [], [], []
         self.fake = {}
+        self.opts = {}
         uc.hook_add(UC_HOOK_CODE, self._kernel, begin=KTEXT[0], end=KTEXT[1])
         uc.hook_add(UC_HOOK_CODE, self._iosf, begin=IOSF_TEXT[0], end=IOSF_TEXT[1])
         uc.hook_add(UC_HOOK_CODE, self._hooks, begin=HOOKS, end=HOOKS + HOOKS_SIZE)
@@ -160,11 +161,11 @@ class Emu:
             self.ret(1)
         elif address == F['store_keys']:
             self.stores.append('effaceable key store called (retained-key count from caller stack)')
-            self.ret(1)
+            self.ret(0 if self.opts.get('store_fails') else 1)
         elif address == F['write_header_to_media']:
             this, off_lo, off_hi, hdr = a
             self.writes.append((off_lo | off_hi << 32, self.rd(hdr, BLOCK)))
-            self.ret(1)
+            self.ret(0 if self.opts.get('fail_write') == len(self.writes) else 1)
 
     def _iosf(self, uc, address, size, _):
         if address == IOMEDIA_UNMAP:
@@ -216,6 +217,8 @@ class Emu:
             self.ret(1)
         elif name in ('__ZNK8OSObject7releaseEv', '__ZNK8OSObject7releaseEi', '__ZNK15OSMetaClassBase7releaseEv'):
             self.ret(0)
+        elif name == '__ZN24IOCPUInterruptController15enableInterruptEP9IOServicei':
+            self.ret(0)                             # n42tool unmapguard's stub: movs r0,#0; bx lr
         elif name == '__ZNK9IOService10isInactiveEv':
             self.ret(0)
         elif name == '_memcmp':
@@ -279,11 +282,16 @@ class Emu:
         return obj
 
 
-def run(kc, header, rewrite, expected=None, mutate=None):
+UNMAP_GUARD_STUB = 0x8032061c   # IOCPUInterruptController::enableInterrupt
+
+
+def run(kc, header, rewrite, expected=None, mutate=None, **opts):
     e = Emu(kc)
+    e.opts = opts
     # IOMedia-like disk0: Apple's unmap validator at 0x8072e2c4 runs on it.
     e.driver = e.vtable({0x364: 'driver_unmap'})
-    provider = e.vtable({0x364: IOMEDIA_UNMAP | 1, 0x1cc: 'get_provider', 0x394: 'is_writable'})
+    unmap_slot = (UNMAP_GUARD_STUB | 1) if opts.get('guard') else (IOMEDIA_UNMAP | 1)
+    provider = e.vtable({0x364: unmap_slot, 0x1cc: 'get_provider', 0x394: 'is_writable'})
     e.w32(provider + 0x60, 0); e.w32(provider + 0x64, 0)                  # base
     e.w32(provider + 0x68, MEDIA & 0xffffffff); e.w32(provider + 0x6c, MEDIA >> 32)
     e.w32(provider + 0x70, 3)                                             # open level
@@ -345,8 +353,19 @@ def main():
     cases.update({'drop_data_encryption': drop_encryption, 'data_end_past_limit': end_too_high,
                   'torn_entries': garbage_entries, 'bad_signature': bad_signature})
     report = {}
+    failures = {
+        'store_fails': dict(store_fails=True),
+        'primary_write_fails': dict(fail_write=1),
+        'primary_write_fails_guarded': dict(fail_write=1, guard=True),
+        'backup_write_fails': dict(fail_write=2),
+        'backup_write_fails_guarded': dict(fail_write=2, guard=True),
+        'proposed_guarded': dict(guard=True),
+    }
+    for name, o in failures.items():
+        cases[name] = o
     for name, mutate in cases.items():
-        r = run(kc, header, rewrite, expected, mutate)
+        o = mutate if isinstance(mutate, dict) else {}
+        r = run(kc, header, rewrite, expected, None if isinstance(mutate, dict) else mutate, **o)
         after = r.pop('_after', None)
         if name == 'proposed' and after is not None and len(sys.argv) > 5:
             open(sys.argv[5], 'wb').write(after)
