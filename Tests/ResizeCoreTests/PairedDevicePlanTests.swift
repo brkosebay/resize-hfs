@@ -59,7 +59,8 @@ final class PairedDevicePlanTests: XCTestCase {
 
     func testNewRootCeilingCountsOnlyTypedRetainedProviders() throws {
         let medium: UInt64 = 64_000_000_000
-        let reports = [(Optional(hfsType), UInt64(582_123_520)), ("Apple_HFS", 3_298_283_520), (nil, 3_298_283_520)]
+        // Partitions end by iOS's limit: 945 chunks of 64 MiB plus 0x6000.
+        let reports = [(Optional(hfsType), UInt64(24_576)), ("Apple_HFS", 2_716_184_576), (nil, 2_716_184_576)]
         for (hint, expected) in reports {
             let report = observed(providerBytes: target, linux: true, wholeBytes: medium, systemHint: hint)
             let plan = try PairedDevicePlan(observed: report, requestedBytes: target)
@@ -70,10 +71,16 @@ final class PairedDevicePlanTests: XCTestCase {
             XCTAssertTrue(bound.belowMinimumRoot)
             XCTAssertEqual(plan.assessment, .providerAtTarget)
         }
-        let threshold = target + 17_752_043_520 + (8 << 30)
-        let report = observed(providerBytes: target, linux: true, wholeBytes: threshold)
-        let bound = try XCTUnwrap(PairedDevicePlan(observed: report, requestedBytes: target / 2).newRootCapacityBound)
-        XCTAssertEqual(bound.upperBoundBytes, 8 << 30)
+        // 8 GiB past the providers on the medium is not 8 GiB of room: iOS
+        // keeps the last eight chunks out of the virtual space.
+        let counted = target + 17_752_043_520
+        let tight = observed(providerBytes: target, linux: true, wholeBytes: counted + (8 << 30))
+        let short = try XCTUnwrap(PairedDevicePlan(observed: tight, requestedBytes: target / 2).newRootCapacityBound)
+        XCTAssertEqual(short.upperBoundBytes, 508 * (128 << 20) + 0x6000 - counted)
+        XCTAssertTrue(short.belowMinimumRoot)
+        let roomy = observed(providerBytes: target, linux: true, wholeBytes: 72_000_000_000)
+        let bound = try XCTUnwrap(PairedDevicePlan(observed: roomy, requestedBytes: target / 2).newRootCapacityBound)
+        XCTAssertEqual(bound.upperBoundBytes, 528 * (128 << 20) + 0x6000 - counted)
         XCTAssertFalse(bound.belowMinimumRoot)
     }
 

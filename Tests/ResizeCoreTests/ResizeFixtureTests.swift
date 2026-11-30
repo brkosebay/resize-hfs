@@ -38,7 +38,11 @@ final class ResizeFixtureTests: XCTestCase {
         XCTAssertEqual(bootAndRoot.bootFirstChunk, 682)
         XCTAssertEqual(bootAndRoot.bootBytes, 512 << 20)
         XCTAssertEqual(bootAndRoot.rootFirstChunk, 690)
-        XCTAssertEqual(bootAndRoot.rootBytes, 17_649_631_232)
+        // 264 chunks of virtual room before iOS's limit, less the 8-chunk XBOOTLDR.
+        XCTAssertEqual(bootAndRoot.rootBytes, 256 * (64 << 20))
+        XCTAssertEqual(released.inspection.virtualRoomBytes, 17_752_064_000)
+        XCTAssertEqual(plan.projectedVirtualRoomBytes, released.inspection.virtualRoomBytes)
+        XCTAssertEqual(measured.inspection.virtualRoomBytes, 0x5000)
         XCTAssertEqual(plan.projectedOrchard?.bootAndRoot?.rootBytes, bootAndRoot.rootBytes)
         let unchanged = try released.plan(requestedBytes: 40 * gib + 1)
         XCTAssertEqual(unchanged.alignedFilesystemBytes, 40 * gib)

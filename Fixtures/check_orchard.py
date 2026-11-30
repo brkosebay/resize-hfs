@@ -18,6 +18,27 @@ TOOLS_FIXTURES = Path(os.environ.get("ORCHARD_TOOLS_FIXTURES",
 RUST_PLANNER = os.environ.get("ORCHARD_RUST_PLANNER")
 MEDIA_BYTES = 64_000_000_000
 SECTOR = 4096
+ROOT_MINIMUM = 8 << 30
+
+
+def ios_limit(chunk_bytes):
+    # iOS 8.4.1 LwVM (N42 kernelcache: geometry 0x80a71afc, header check
+    # 0x80a71f30): partitions end by the medium's whole chunks less eight,
+    # after a header reserve of two blocks and 16 KiB.
+    return (MEDIA_BYTES // chunk_bytes - 8) * chunk_bytes + 2 * SECTOR + 0x4000
+
+
+def last_end(header):
+    count = struct.unpack_from("<I", header, 0x28)[0]
+    return max(struct.unpack_from("<Q", header, 0x200 + 128 * i + 40)[0] for i in range(count))
+
+
+def ios_capped(offer, header, chunk_bytes):
+    # The pinned Orchard allocator offers whole physical runs. iOS allows a new
+    # entry only the whole chunks between the last partition and its limit.
+    room = max(ios_limit(chunk_bytes) - last_end(header), 0) // chunk_bytes * chunk_bytes
+    capped = min(offer, room)
+    return capped if capped >= ROOT_MINIMUM else 0
 
 
 def resize(command, directory, *args):
@@ -85,7 +106,9 @@ class P105OrchardTests(unittest.TestCase):
         self.assert_existing_root_candidates(report, layout)
         self.assertEqual(report["newlyReleasedBytes"], 0)
         self.assertEqual(report["bytesInsideDataBeyondFilesystem"], 17_752_043_520)
-        self.assertEqual(report["orchard"]["largestInstallableRunBytes"], largest_free_offer(layout))
+        header = (directory / "lwvm-primary.bin").read_bytes()
+        self.assertEqual(report["orchard"]["largestInstallableRunBytes"],
+                         ios_capped(largest_free_offer(layout), header, report["chunkBytes"]))
         projected = resize("plan", directory, "--data-size", "40GiB")["projectedOrchard"]
         self.assertEqual(projected, resize("inspect", FIXTURES / "p105-released")["orchard"])
 
@@ -99,12 +122,16 @@ class P105OrchardTests(unittest.TestCase):
         root = plan["root"]
         self.assertTrue(root["create"])
         self.assertEqual(root["start"] * SECTOR, 45_768_245_248)
+        # The pinned Orchard planner offers the whole 271-chunk physical run.
         self.assertEqual(root["blocks"] * SECTOR, 18_186_502_144)
         report = resize("inspect", directory)
         self.assert_existing_root_candidates(report, layout)
         offered = report["orchard"]["installableRun"]
+        header = (directory / "lwvm-primary.bin").read_bytes()
         self.assertEqual(offered["firstChunk"] * report["chunkBytes"], target.start * SECTOR)
-        self.assertEqual(offered["chunkCount"] * report["chunkBytes"], target.bytes(SECTOR))
+        self.assertEqual(offered["chunkCount"] * report["chunkBytes"],
+                         ios_capped(target.bytes(SECTOR), header, report["chunkBytes"]))
+        self.assertEqual(report["virtualRoomBytes"], ios_limit(report["chunkBytes"]) - last_end(header))
 
     def test_historical_linux_proposal(self):
         directory = FIXTURES / "p105-allocated"
@@ -132,6 +159,13 @@ class P105OrchardTests(unittest.TestCase):
                 struct.pack_into(">II", hfs, 44, data["bytes"] // SECTOR, 0)
                 for copy in ("primary", "alternate"):
                     (directory / f"hfs-{copy}.bin").write_bytes(hfs)
+                if last_end(header) > ios_limit(snap["chunk_bytes"]):
+                    # iOS would refuse this header; so does resize-hfs.
+                    refused = subprocess.run([RESIZER, "inspect", "--fixture", directory, "--json"],
+                                             capture_output=True, text=True)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("past the virtual space iOS allows", refused.stderr)
+                    continue
                 report = resize("inspect", directory)
                 self.assertEqual(report["dataPartitionBytes"], data["bytes"])
                 self.assertEqual(report["chunkBytes"], snap["chunk_bytes"])
@@ -141,7 +175,7 @@ class P105OrchardTests(unittest.TestCase):
                                  [(p["name"], p["bytes"]) for p in snap["partitions"]])
                 layout = orchard_layout(directory)
                 self.assert_existing_root_candidates(report, layout)
-                expected = largest_free_offer(layout)
+                expected = ios_capped(largest_free_offer(layout), header, snap["chunk_bytes"])
                 self.assertEqual(report["orchard"]["largestInstallableRunBytes"], expected)
                 plan = resize("plan", directory, "--data-size", str(data["bytes"]))
                 self.assertEqual(plan["projectedOrchard"], report["orchard"])

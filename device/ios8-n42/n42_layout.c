@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
+_Static_assert(N42_DATA_BEGIN + N42_DATA_BYTES == N42_VIRTUAL_END, "Stock Data ends at iOS's LwVM limit");
+
 static const unsigned char lwvm_magic[16] = {
     0x6a,0x90,0x88,0xcf,0x8a,0xfd,0x63,0x0a,0xe3,0x51,0xe2,0x48,0x87,0xe0,0xb9,0x8b
 };
@@ -83,6 +85,8 @@ int n42_lwvm_valid(const unsigned char h[N42_BLOCK], uint64_t data_bytes, const 
     if (!descriptor(data, "Data", N42_DATA_BEGIN, data_bytes, N42_DATA_ATTRIBUTES))
         return fail(why, "Data entry differs from the expected size or identity");
     if (!memcmp(system + 16, data + 16, 16)) return fail(why, "System and Data share a GUID");
+    if (n42_le(system + 40, 8) > N42_VIRTUAL_END || n42_le(data + 40, 8) > N42_VIRTUAL_END)
+        return fail(why, "An LwVM entry ends past the virtual limit iOS allows");
     unsigned char seen[2][1024] = {{0}};
     unsigned need[2] = {chunks_for(N42_SYSTEM_BYTES), chunks_for(data_bytes)}, count[2] = {0, 0};
     for (unsigned slot = 0; slot < 1024; ++slot) {

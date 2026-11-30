@@ -14,7 +14,8 @@ public struct PairedDevicePlan: Encodable {
     }
 
     /// A new descriptor must fit alongside all retained, disjoint virtual
-    /// ranges in a valid LwVM layout. Unknown entries can only reduce the room.
+    /// ranges in a valid LwVM layout, all ending by `CheckedLwVM.virtualEnd`.
+    /// Unknown entries can only reduce the room.
     public struct NewRootCapacityBound: Encodable {
         public let upperBoundBytes: UInt64
         public let countedProviders: [String]
@@ -25,7 +26,9 @@ public struct PairedDevicePlan: Encodable {
         fileprivate init?(wholeBytes: UInt64, providers: [DeviceMediaInventory.Media]) {
             guard Set(providers.map(\.partitionNumber)).count == providers.count,
                   Set(providers.map(\.bsdName)).count == providers.count else { return nil }
-            var remaining = wholeBytes
+            // Partitions end by the virtual limit iOS allows, not the medium's end.
+            guard let chunk = CheckedLwVM.chunkBytes(mediaBytes: wholeBytes) else { return nil }
+            var remaining = CheckedLwVM.virtualEnd(mediaBytes: wholeBytes, chunkBytes: chunk)
             for provider in providers {
                 guard provider.bytes <= remaining else { return nil }
                 remaining -= provider.bytes

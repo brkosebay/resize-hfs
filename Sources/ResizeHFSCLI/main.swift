@@ -121,6 +121,7 @@ private func show(_ report: FixtureInspection) {
     print("  Inside Data beyond the filesystem: \(report.bytesInsideDataBeyondFilesystem) B")
     print("  LwVM chunk size: \(report.chunkBytes) B")
     print("  Physically free whole chunks: \(report.physicallyFreeBytes) B")
+    print("  Virtual room iOS allows for a new entry: \(report.virtualRoomBytes) B (partitions end by byte \(report.virtualEndBytes))")
     let release = report.newlyReleasedBytes.map { "\($0) B" } ?? "unknown (no earlier header pair)"
     print("  Newly released from Data since baseline: \(release)")
     showFreeSpace(report.orchard)
@@ -151,6 +152,9 @@ private func show(_ plan: FixturePlan) {
     if let orchard = plan.projectedOrchard, let retained = plan.projectedDataPartitionBytes,
        retained != plan.observed.dataPartitionBytes {
         print("\nProjected Orchard space")
+        if let room = plan.projectedVirtualRoomBytes {
+            print("  Virtual room iOS allows for a new entry: \(room) B")
+        }
         showFreeSpace(orchard)
     }
 }
