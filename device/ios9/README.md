@@ -130,7 +130,9 @@ bytes and backing provider bytes. `statfs` supplies the mount source and block
 counts. The reader looks up that source in IOKit and reads the IOMedia
 `Size` property as a 64-bit integer. It samples both mounts twice, comparing
 filesystem IDs, registry entry IDs, provider sizes and filesystem geometry.
-Free space comes from the second sample. [Darwin statfs fields](https://github.com/apple-oss-distributions/xnu/blob/xnu-3248.60.10/bsd/sys/mount.h) · [IOKit BSD name matching](https://github.com/apple-oss-distributions/IOKitUser/blob/main/IOKitLib.h)
+The second sample supplies the free block count. The current build also
+reports the blocks available after the HFS reserve in `filesystemAvailableBytes`.
+[Darwin statfs fields](https://github.com/apple-oss-distributions/xnu/blob/xnu-3248.60.10/bsd/sys/mount.h) · [IOKit BSD name matching](https://github.com/apple-oss-distributions/IOKitUser/blob/main/IOKitLib.h)
 
 Build the unsigned ARMv7 executable with an iPhoneOS SDK on macOS.
 

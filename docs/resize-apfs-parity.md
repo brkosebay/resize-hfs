@@ -1,5 +1,22 @@
 # Resize HFS for the iPad mini 1
 
+## Current implementation, 27 November 2026
+
+The ARMv7 UIKit app implements storage overview and size editing, followed
+by review, a confirmation prompt and a result that survives reopening the
+app. The detached HFS worker supports shrink checkpoints and grow-back
+inside the Data partition. It also reads existing single-step receipts.
+The app can export reviewed partition changes for an offline HFS check and
+a Linux recovery write. The owner can keep Data, leave chunks free, or create
+an unformatted Linux partition. Replacing a following partition requires
+an explicit choice in the editor. [App and CLI guide](../App/README.md)
+
+The device record includes a physical 40 GiB filesystem and a retained
+60,701,716,480-byte partition. Tests for the new package cover the UIKit
+workflow and the worker using fixtures. Physical tests of the new UI,
+stepwise stop, grow-back and the offline writer remain open. The dated
+design and device research below explain how the app reached this point.
+
 The first Orchard milestone is a CLI that can leave **verified, unallocated
 LwVM space** after iOS Data. Orchard can then offer that space to its installer.
 Start with the profile for which there is physical evidence, the 64 GB iPad

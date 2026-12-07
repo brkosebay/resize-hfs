@@ -1,16 +1,34 @@
 # resize-hfs
 
-Tools for investigating HFS+ and HFSX storage on older Apple devices. This
-project lives at [shaynelegault/resize-hfs](https://github.com/shaynelegault/resize-hfs).
-It grew from the iPad mini 1 Wi-Fi work for OrchardLinux and may be contributed
-to OrchardLinux as its device support develops.
+Resize HFS brings the Resize APFS workflow to the original iPad mini. The
+ARMv7 app shows the HFS filesystem, its backing Data partition and the LwVM
+chunks available to Orchard. Enter a size, review the proposed layout, then
+follow the operation from the app or over USB.
 
-The Swift commands inspect saved regular files and paired USB devices. A separate macOS lab tests
-filesystem shrinking on newly created, disposable disk images. Work toward
-an iOS 9 resize helper is tracked in [the device roadmap](docs/ios9-roadmap.md).
-The [P105 implementation plan](docs/resize-apfs-parity.md) starts with a host
-CLI that releases verified LwVM space for Orchard, then adds an iOS 9 UI
-modeled on Resize APFS. Its first milestone is read-only inspection and plan review.
+## Install the iPad app
+
+The first write profile is the 64 GB Wi-Fi iPad mini (`iPad2,5`) on iOS 9.3.5
+build 13G36. The device needs an existing root SSH login and a working iOS
+package manager. From this directory on a Mac with Xcode, run the following.
+
+```sh
+python3 App/package.py
+python3 host/ipad.py login
+python3 host/ipad.py install-ui
+```
+
+Open **Resize HFS** on the Home Screen. The app can keep Data at its current
+partition size or prepare an offline plan to release whole chunks and create
+an unformatted Linux partition. The filesystem worker keeps a receipt on
+the iPad when the app closes. Back up the device before changing storage.
+
+The earlier native CLI completed a physical shrink to 40 GiB. The new app,
+variable-size worker and offline partition writer still need end-to-end tests
+on hardware. The Mac walkthrough uses synthetic storage.
+[App controls and recovery](App/README.md) · [Hardware record](docs/validation.md#restored-p105-native-cli-resize)
+
+The Swift tools also inspect saved headers or a paired USB device. A macOS
+image lab exercises the host HFS driver. [Resize APFS feature comparison](docs/resize-apfs-parity.md)
 
 The November 2026 handover records the last verified iPad layout, the tested
 ARMv7 reader and how to resume after restoring the device. [P105 handover](docs/p105-handover.md)
@@ -39,8 +57,9 @@ On 27 November 2026 this CLI completed the transition on the freshly restored
 iPad. Independent header reads confirmed the smaller filesystem and byte-identical
 LwVM tables. [Restored-device test](docs/validation.md#restored-p105-native-cli-resize)
 
-Apply requires the plan ID from this iPad. Its Data partition retains its
-original capacity. Physical LwVM release for Orchard is a later operation.
+This single-step command requires the plan ID from this iPad and retains
+the original Data partition. The app can prepare a separate recovery plan
+for that space.
 See [iPad commands, verification and recovery](device/ios9/README.md#native-data-filesystem-cli).
 
 ## Inspect and plan a P105 Data resize

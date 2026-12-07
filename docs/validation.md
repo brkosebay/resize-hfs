@@ -649,3 +649,109 @@ The post-resize plan marked a second apply unavailable. The private host receipt
 raw extracts stay outside Git. Unmounted fsck and post-reboot verification
 on this restore, protected-file relocation on this run, and native LwVM
 release remain separate qualification work. [Exact tested executable](../device/ios9/qualified/resize-hfs)
+
+## ARMv7 app and storage workflow
+
+On 27 November 2026 the paired USB disk-usage service on the connected
+`iPad2,5` reported a Data filesystem of 42,949,672,960 bytes. Its diagnostics
+service reported 60,701,716,480 bytes for `disk0s1s2` (Data) and 2,716,160,000
+bytes for `disk0s1s1` (System). A separate paired query of `disk0` returned
+64,000,000,000 bytes with a 4,096-byte block. Apple File Conduit independently
+returned 42,949,672,960 bytes for the mounted filesystem. The difference of
+17,752,043,520 bytes still belongs to Data.
+
+The app's C planner also read the matching archived physical headers from
+the earlier 40 GiB resize. On that input, **Leave unallocated** projected
+an 18,186,502,144-byte contiguous run. The offline checker reproduced the
+proposed table, including a separate proposal with an unformatted Linux
+entry. The replay used copies on the Mac.
+
+The UIKit walkthrough on macOS exercised the editor and review screens,
+the confirmation dialog and a client restart while a fixture resize ran.
+It observed the new Linux entry and acknowledged the result. A second client
+started a grow while the editor was open. The UI restored the unfinished
+draft after a connection loss and followed that grow after a second disconnect.
+The screenshots covered 768 by 1,024 and 320 by 568 points.
+
+Portable tests exercised the native worker with saved headers through a
+multi-step shrink, stop and grow-back. A synthetic dense allocation bitmap
+gave the first shrink a 256 MiB step. Tests of a fragmented allocation file
+compared the selected boundary with the individual HFS allocation bits.
+Separate recovery tests checked a Linux proposal
+against Orchard's historical partition bytes and wrote both copies on a
+disposable sparse file, including a check after a simulated disconnect.
+
+On 27 November a separate run on a disposable macOS HFSX image shrank the
+filesystem from 192 MiB to 96 MiB and grew it back to 192 MiB. A file whose
+extents crossed the shrink boundary moved and kept its contents. The
+unmounted filesystem passed its read-only check. The image hash stayed
+the same through read-only verification.
+
+A second disposable copy kept its 192 MiB backing device while HFSX grew
+from 96 MiB to 100 MiB and shrank back to 96 MiB. At each size, the primary
+header agreed with the copies at the filesystem end and the partition end.
+Read-only fsck passed both times. The test file kept its SHA-256 digest.
+
+The editor and native worker use the available block count that HFS reports
+after reserving space. A test with exactly enough available blocks to reach
+40 GiB required a target one 4,096-byte block larger. When the available
+space fell after the first step, the worker stopped at the verified size.
+[HFS shrink check](https://github.com/apple-oss-distributions/hfs/blob/d1bac2f062e6e9c0dfcce302d9aacb10173d0eea/core/hfs_resize.c#L611)
+and [HFS volume counters](https://github.com/apple-oss-distributions/hfs/blob/d1bac2f062e6e9c0dfcce302d9aacb10173d0eea/core/hfs_vfsops.c#L2237).
+
+The connected iPad registered the package and ran the new ARMv7 CLI. Its
+Home Screen service returned the Resize HFS icon, and its app registry
+listed the `resize-hfs` URL scheme. The mounted report agreed with Apple's
+paired disk service. After reading and
+acknowledging the previous 40 GiB result, the worker accepted a preview of
+44,023,414,784 bytes (41 GiB) inside the existing Data partition.
+
+An early UIKit build crashed on entry to `main` on 13G36. The crash report
+and disassembly showed dyld starting in ARM mode at Thumb instructions.
+The package now compiles the app and its socket helper with `-marm` and
+checks the entry-point symbol of each executable before packaging.
+
+The app, native worker and partition writer still need a complete run
+on the device. [Build and recovery commands](../App/README.md)
+
+### 40 → 41 → 40 GiB validation on 27 November 2026
+
+The archived P105 primary HFSX header and both alternates independently
+gave 14,819,755 allocation blocks before the original shrink and 10,485,760
+afterward. Each block was 4,096 bytes. Both saved LwVM copies matched the
+pre-resize table. The last hardware receipt is for the 40 GiB filesystem
+inside the 60,701,716,480-byte Data partition. The device also returned a
+plan for 41 GiB.
+
+The portable worker then ran **40 → 41 → 40 GiB on regular files**. The
+regression test begins with the acknowledged single-step receipt. It checks
+each new plan, the primary HFSX header, both alternates, the byte-for-byte
+partition tables and the number of resize calls. A separate rehearsal fed
+the archived device headers through the Terminal driver and the Swift
+inspector. Declining the prompt issued zero new resize calls. Completing
+both legs issued one call per leg, and reopening the completed run issued
+zero further calls.
+
+The app's fixture service completed the same round trip in a headless
+Catalyst run. A fresh client connected after each operation started, read
+the verified result and acknowledged it. The provider stayed at
+60,701,716,480 bytes and both partition-table copies kept their original bytes.
+
+The recovery suite also injected a cache-flush failure after writing the
+backup partition table on a disposable sparse file. After reopening the
+file, inspection found the original primary and the proposed backup.
+Both preflight and a second apply stopped before issuing another write.
+
+The local run passed 75 Swift tests, 8 CLI tests, 63 native-helper tests,
+63 image-lab unit tests, 13 host tests and 4 Orchard compatibility checks.
+Two optional Rust comparisons lacked a local planner executable. A new
+mounted image run and UIKit walkthrough were blocked by the Mac session's
+disk-image and GUI services. Readback of three retained image states
+verified the relocated 4 MiB file and all 18 independent bitmap-boundary
+comparisons.
+
+Two clean source directories produced the identical signed ARMv7 package
+`104e0fddb5f2f5d67ab22ecf0997045c849334e566bf00dc7406fb234482271f`.
+The app, bridge and worker passed signature and ARM entry-point checks.
+The physical round trip with this build is pending. The Mac enumerated the
+iPad on USB, but the session could not open usbmuxd to query its live receipt.
