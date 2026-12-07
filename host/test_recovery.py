@@ -389,7 +389,7 @@ printf '%s\\n' "$name" >> "$P105_FENCE_LOG"
         with patch.object(recovery,"run_linux",side_effect=TimeoutError("preflight disconnected")) as probe:
             with self.assertRaises(TimeoutError):
                 recovery.preflight(None,plan,checked,self.dir)
-            self.assertEqual(probe.call_args.args[-1], "preflight")
+            self.assertEqual(probe.call_args.args[3], "preflight")
             self.assertFalse((self.dir/"linux-preflight.json").exists())
             self.assertFalse((self.dir/"write-intent.json").exists())
         before_hash = recovery.sha(base64.b64decode(plan["before"]))
@@ -403,7 +403,7 @@ printf '%s\\n' "$name" >> "$P105_FENCE_LOG"
                 recovery.apply(None,plan,checked,self.dir,checked["planID"])
             with self.assertRaises(FileExistsError):
                 recovery.apply(None,plan,checked,self.dir,checked["planID"])
-            self.assertEqual([call.args[-1] for call in calls.call_args_list], ["apply"])
+            self.assertEqual([call.args[3] for call in calls.call_args_list], ["apply"])
         self.assertEqual(json.loads((self.dir/"write-intent.json").read_text())["plan"],plan)
 
     def test_apply_requires_a_fresh_plan_proof_and_worker_bound_preflight(self):
@@ -469,6 +469,93 @@ printf '%s\\n' "$name" >> "$P105_FENCE_LOG"
             with self.assertRaisesRegex(ValueError, "fresh Linux recovery preflight"):
                 recovery.apply(None, changed_plan, checked, self.dir, checked["planID"])
             worker.assert_not_called()
+
+    def test_worker_bytes_stay_frozen_from_admission_through_dispatch(self):
+        plan = plain_ticket()
+        checked = self.review(plan)
+        anchors = {str(p): "f" * 64 for p in recovery.offsets(
+            base64.b64decode(plan["before"]), TARGET, SOURCE).values()}
+        proof = dict(kind="resize-hfs.offline-proof.v1", planID=checked["planID"],
+                     filesystemBytes=TARGET, fsckExit=0, anchors=anchors)
+        recovery.persist(self.dir / "offline-proof.json", proof)
+        before_hash = recovery.sha(base64.b64decode(plan["before"]))
+        preflight_result = {"pair": "original", "witnessesMatch": True,
+                            "headerSHA256": [before_hash] * 2}
+        first = b'print("first")\n'
+        second = b'print("second")\n'
+        worker_path = self.dir / "linux-worker.py"
+        worker_path.write_bytes(first)
+        captured = []
+
+        def preflight_call(_remote, _plan, _proof, action, worker, expected_identity=None):
+            self.assertEqual(action, "preflight")
+            self.assertIsNone(expected_identity)
+            captured.append(worker)
+            worker_path.write_bytes(second)
+            return preflight_result
+
+        with patch.object(recovery, "WORKER", worker_path), \
+                patch.object(recovery, "run_linux", side_effect=preflight_call):
+            receipt = recovery.preflight(None, plan, checked, self.dir)
+        self.assertEqual(captured, [first])
+        self.assertEqual(receipt["workerSHA256"], recovery.sha(first))
+
+        with patch.object(recovery, "WORKER", worker_path), \
+                self.assertRaisesRegex(ValueError, "fresh Linux recovery preflight"):
+            recovery.admit_apply(plan, checked, self.dir, checked["planID"])
+
+        worker_path.write_bytes(first)
+        with patch.object(recovery, "WORKER", worker_path):
+            admitted_proof, admitted_receipt, frozen = recovery.admit_apply(
+                plan, checked, self.dir, checked["planID"])
+        self.assertEqual(frozen, first)
+        worker_path.write_bytes(second)
+        after_hash = recovery.sha(base64.b64decode(plan["after"]))
+        applied = {"pair": "proposed", "headerSHA256": [after_hash] * 2}
+
+        def apply_call(_remote, _plan, _proof, action, worker, expected_identity=None):
+            self.assertEqual(action, "apply")
+            self.assertEqual(worker, first)
+            self.assertIsNone(expected_identity)
+            return applied
+
+        with patch.object(recovery, "WORKER", worker_path), \
+                patch.object(recovery, "run_linux", side_effect=apply_call):
+            result = recovery.dispatch_apply(
+                None, plan, checked, self.dir, checked["planID"], admitted_proof,
+                admitted_receipt, frozen)
+        self.assertEqual(result, applied)
+
+    def test_linux_dispatch_guard_checks_identity_before_frozen_worker(self):
+        identity_path = self.dir / "identity.json"
+        sentinel = self.dir / "worker-ran"
+        expected = {"profile": "p105ap", "ecid": 0x123456789ABC,
+                    "boot_id": "12345678-1234-4234-8234-123456789abc"}
+        worker = ("from pathlib import Path\n" +
+                  f"Path({str(sentinel)!r}).write_text('ran')\n").encode()
+
+        invalid = (
+            {**expected, "ecid": expected["ecid"] + 1},
+            {**expected, "profile": "p105"},
+            {**expected, "boot_id": "12345678-1234-4234-8234-123456789abd"},
+            {**expected, "extra": 1},
+        )
+        for record in invalid:
+            with self.subTest(record=record):
+                identity_path.write_text(json.dumps(record))
+                identity_path.chmod(0o600)
+                source = recovery.guarded_worker_source(
+                    worker, expected, identity_path=str(identity_path), identity_uid=os.getuid())
+                result = subprocess.run([sys.executable, "-c", source], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(sentinel.exists())
+
+        identity_path.write_text(json.dumps(expected))
+        identity_path.chmod(0o600)
+        source = recovery.guarded_worker_source(
+            worker, expected, identity_path=str(identity_path), identity_uid=os.getuid())
+        subprocess.run([sys.executable, "-c", source], check=True)
+        self.assertEqual(sentinel.read_text(), "ran")
 
     def test_native_fsck_requires_unmounted_matching_identity_and_stable_raw_witnesses(self):
         from uuid import UUID

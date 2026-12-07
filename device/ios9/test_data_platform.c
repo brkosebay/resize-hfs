@@ -34,6 +34,11 @@ int sample_shrink_boundary(int fd, const struct data_snapshot *s, uint64_t floor
     return ok;
 }
 int inspect_mounted(void) { return 0; }
+int read_platform_ecid(uint64_t *ecid) {
+    if (configured("missing-ecid")) return 0;
+    *ecid = configured("wrong-ecid") ? UINT64_C(0x123456789abd) : UINT64_C(0x123456789abc);
+    return 1;
+}
 
 void sha256_hex(const void *bytes, size_t size, char hex[65]) {
     // Substitute a deterministic digest for CommonCrypto in the portable control-flow tests.

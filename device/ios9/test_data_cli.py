@@ -200,6 +200,23 @@ class DataCLI(unittest.TestCase):
         self.assertEqual(self.session("done", token)["state"], "stopped")
         self.assertEqual((self.work / "calls").read_text(), "call\n")
 
+    def test_bound_start_checks_ecid_in_the_mutating_process(self):
+        token = self.session("plan", TARGET)["planID"]
+        for ecid, mode in (("123456789abd", ""), ("123456789abc", "wrong-ecid"),
+                           ("123456789abc", "missing-ecid")):
+            with self.subTest(ecid=ecid, mode=mode):
+                self.session("start-bound", TARGET, token, ecid, mode=mode, success=False)
+                self.assertFalse((self.work / "calls").exists())
+                self.assertFalse((self.work / ".resize-hfs-session-v2").exists())
+        result = self.session("start-bound", TARGET, token, "123456789abc")
+        self.assertEqual(result["state"], "submitted")
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if self.session("status")["state"] == "complete":
+                break
+            time.sleep(.015)
+        self.assertGreaterEqual((self.work / "calls").read_text().count("call\n"), 1)
+
     def test_session_crash_after_kernel_call_recovers_observed_boundary(self):
         token = self.session("plan", TARGET)["planID"]
         self.session("apply", TARGET, token, mode="crash-after", success=False)

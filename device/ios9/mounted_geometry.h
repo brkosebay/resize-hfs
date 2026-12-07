@@ -18,6 +18,7 @@ struct mounted_volume {
 
 int read_sysctl_string(const char *key, char *buffer, size_t capacity);
 int read_mounted_volume(const char *path, struct mounted_volume *volume);
+int read_platform_ecid(uint64_t *ecid);
 int inspect_mounted(void);
 
 #endif

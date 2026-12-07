@@ -14,6 +14,7 @@ _Static_assert(sizeof(((struct statfs *)0)->f_blocks) == 8, "64-bit statfs count
 // The iOS SDK omits IOKitLib.h. These declarations match the IOKit user ABI.
 CFMutableDictionaryRef IOBSDNameMatching(mach_port_t, uint32_t, const char *);
 mach_port_t IOServiceGetMatchingService(mach_port_t, CFDictionaryRef);
+mach_port_t IORegistryEntryFromPath(mach_port_t, const char *);
 boolean_t IOObjectConformsTo(mach_port_t, const char *);
 kern_return_t IORegistryEntryGetRegistryEntryID(mach_port_t, uint64_t *);
 CFTypeRef IORegistryEntryCreateCFProperty(mach_port_t, CFStringRef, CFAllocatorRef, uint32_t);
@@ -23,6 +24,31 @@ int read_sysctl_string(const char *key, char *buffer, size_t capacity) {
     size_t size = capacity;
     if (sysctlbyname(key, buffer, &size, NULL, 0) || size < 2 || size > capacity) return 0;
     return memchr(buffer, '\0', size) == buffer + size - 1;
+}
+
+int read_platform_ecid(uint64_t *ecid) {
+    if (!ecid) return 0;
+    mach_port_t chosen = IORegistryEntryFromPath(MACH_PORT_NULL, "IODeviceTree:/chosen");
+    if (!chosen) return 0;
+    int ok = 0;
+    CFStringRef key = CFStringCreateWithCString(NULL, "unique-chip-id", kCFStringEncodingASCII);
+    if (key) {
+        CFTypeRef value = IORegistryEntryCreateCFProperty(chosen, key, NULL, 0);
+        if (value) {
+            if (CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength(value) == 8) {
+                const UInt8 *bytes = CFDataGetBytePtr(value);
+                uint64_t found = 0;
+                if (bytes) {
+                    for (unsigned i = 0; i < 8; ++i) found |= (uint64_t)bytes[i] << (8 * i);
+                    if (found) { *ecid = found; ok = 1; }
+                }
+            }
+            CFRelease(value);
+        }
+        CFRelease(key);
+    }
+    if (IOObjectRelease(chosen) != KERN_SUCCESS) ok = 0;
+    return ok;
 }
 
 static int media_geometry(struct mounted_volume *volume) {

@@ -30,9 +30,11 @@ EXPECTED_IMPORTS = {
 OPTIONAL_LINKER_IMPORTS = {'dyld_stub_binder'}
 MOUNTED_LIBRARIES = EXPECTED_LIBRARIES | {'/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'}
 MOUNTED_IMPORTS = {
-    '_CFGetTypeID', '_CFNumberGetTypeID', '_CFNumberGetValue', '_CFNumberIsFloatType',
+    '_CFDataGetBytePtr', '_CFDataGetLength', '_CFDataGetTypeID', '_CFGetTypeID',
+    '_CFNumberGetTypeID', '_CFNumberGetValue', '_CFNumberIsFloatType',
     '_CFRelease', '_CFStringCreateWithCString', '_IOBSDNameMatching', '_IOObjectConformsTo',
-    '_IOObjectRelease', '_IORegistryEntryCreateCFProperty', '_IORegistryEntryGetRegistryEntryID',
+    '_IOObjectRelease', '_IORegistryEntryCreateCFProperty', '_IORegistryEntryFromPath',
+    '_IORegistryEntryGetRegistryEntryID',
     '_IOServiceGetMatchingService', '_statfs', '_sysctlbyname',
     '___stderrp', '_fprintf', '_fputs', '_memchr', '_memcpy', '_printf', '_puts', '_strcmp', '_strncmp',
 }

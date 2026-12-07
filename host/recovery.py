@@ -11,6 +11,7 @@ import plistlib
 import re
 import secrets
 import shlex
+import stat
 import struct
 import subprocess
 import sys
@@ -42,6 +43,23 @@ def document_sha(value):
     return sha(encoded)
 
 
+def worker_bytes():
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(WORKER, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("The Linux recovery worker must be a regular file.")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read((1 << 20) + 1)
+        if not raw or len(raw) > 1 << 20:
+            raise ValueError("The Linux recovery worker length is invalid.")
+        raw.decode("utf-8")
+        return raw
+    finally:
+        os.close(fd)
+
+
 def decoded(value, size):
     data = base64.b64decode(value, validate=True)
     if len(data) != size:
@@ -49,10 +67,10 @@ def decoded(value, size):
     return data
 
 
-def ticket(path, checker=CHECKER):
-    if path.stat().st_size > 32768:
+def ticket_bytes(raw, checker=CHECKER):
+    if len(raw) > 32768:
         raise ValueError("Oversized recovery plan.")
-    plan = json.loads(path.read_bytes())
+    plan = json.loads(raw)
     if (plan.get("kind"), plan.get("product"), plan.get("build")) != ("resize-hfs.recovery.v1", "iPad2,5", "13G36"):
         raise ValueError("Expected a P105 13G36 recovery plan exported by Resize HFS.")
     before, after = decoded(plan["before"], BLOCK), decoded(plan["after"], BLOCK)
@@ -70,6 +88,10 @@ def ticket(path, checker=CHECKER):
     layout["planID"] = sha(b"resize-hfs/recovery/1\0" + before + after + identity +
                            struct.pack(">QQ", plan["filesystemBytes"], plan["targetBytes"]))
     return plan, layout
+
+
+def ticket(path, checker=CHECKER):
+    return ticket_bytes(path.read_bytes(), checker)
 
 
 def persist(path, record, *, replace=False):
@@ -199,10 +221,57 @@ def prove(remote, plan, layout):
             "observedAt":int(time.time())}
 
 
-def run_linux(remote, plan, proof, action):
+def guarded_worker_source(worker, expected_identity, *, identity_path="/run/orchard/identity.json",
+                          identity_uid=0):
+    if (not isinstance(expected_identity, dict) or
+            set(expected_identity) != {"profile", "ecid", "boot_id"} or
+            expected_identity["profile"] != "p105ap" or
+            type(expected_identity["ecid"]) is not int or
+            not 0 < expected_identity["ecid"] < 2**64 or
+            not isinstance(expected_identity["boot_id"], str) or
+            str(UUID(expected_identity["boot_id"])) != expected_identity["boot_id"] or
+            type(identity_uid) is not int or identity_uid < 0):
+        raise ValueError("The Linux dispatch identity is invalid.")
+    source = worker.decode("utf-8")
+    return f'''import json as _identity_json
+import os as _identity_os
+import stat as _identity_stat
+import uuid as _identity_uuid
+def _identity_unique(pairs):
+    result = {{}}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate identity key")
+        result[key] = value
+    return result
+_identity_flags = _identity_os.O_RDONLY | getattr(_identity_os, "O_CLOEXEC", 0) | getattr(_identity_os, "O_NOFOLLOW", 0)
+_identity_fd = _identity_os.open({identity_path!r}, _identity_flags)
+with _identity_os.fdopen(_identity_fd, "rb") as _identity_stream:
+    _identity_info = _identity_os.fstat(_identity_stream.fileno())
+    _identity_raw = _identity_stream.read(4097)
+if (not _identity_stat.S_ISREG(_identity_info.st_mode) or _identity_info.st_uid != {identity_uid!r} or
+        _identity_stat.S_IMODE(_identity_info.st_mode) != 0o600 or not 0 < len(_identity_raw) <= 4096):
+    raise ValueError("unsafe Linux recovery identity")
+_identity = _identity_json.loads(_identity_raw, object_pairs_hook=_identity_unique)
+_identity_expected = {expected_identity!r}
+if (not isinstance(_identity, dict) or set(_identity) != {{"profile", "ecid", "boot_id"}} or
+        _identity.get("profile") != "p105ap" or type(_identity.get("ecid")) is not int or
+        not isinstance(_identity.get("boot_id"), str) or
+        str(_identity_uuid.UUID(_identity["boot_id"])) != _identity["boot_id"] or
+        _identity != _identity_expected):
+    raise ValueError("Linux recovery identity changed before dispatch")
+_worker_source = {source!r}
+exec(compile(_worker_source, "resize-hfs-linux-media.py", "exec"), {{"__name__": "__main__"}})
+'''
+
+
+def run_linux(remote, plan, proof, action, worker=None, expected_identity=None):
     request = {k:plan[k] for k in ("before","after")}
     request.update(action=action, anchors=proof["anchors"] if proof else {})
-    command = "python3 -c " + shlex.quote(WORKER.read_text())
+    worker = worker_bytes() if worker is None else worker
+    source = (guarded_worker_source(worker, expected_identity)
+              if expected_identity is not None else worker.decode("utf-8"))
+    command = "python3 -c " + shlex.quote(source)
     # Remote.ssh normally supplies -n. This call sends only our fixed JSON request on stdin.
     argv = [v if v != "-nT" else "-T" for v in remote.ssh]
     result = subprocess.run([*argv, command], input=json.dumps(request).encode(), check=True,
@@ -231,18 +300,19 @@ def checked_preflight_result(plan, result):
     return result
 
 
-def preflight(remote, plan, layout, directory):
+def preflight(remote, plan, layout, directory, worker=None):
     if (directory / "write-intent.json").exists():
         raise ValueError("A write was submitted for this plan. Read both copies with status.")
+    worker = worker_bytes() if worker is None else worker
     proof = checked_proof(plan, layout, directory)
-    result = checked_preflight_result(plan, run_linux(remote, plan, proof, "preflight"))
+    result = checked_preflight_result(plan, run_linux(remote, plan, proof, "preflight", worker))
     observed = int(time.time())
     receipt = {
         "kind": "resize-hfs.linux-preflight.v1",
         "planID": layout["planID"],
         "planSHA256": document_sha(plan),
         "proofSHA256": document_sha(proof),
-        "workerSHA256": sha(WORKER.read_bytes()),
+        "workerSHA256": sha(worker),
         "result": result,
         "observedAt": observed,
         "expiresAt": observed + PREFLIGHT_MAX_AGE,
@@ -251,7 +321,7 @@ def preflight(remote, plan, layout, directory):
     return receipt
 
 
-def checked_preflight(plan, layout, proof, directory):
+def checked_preflight(plan, layout, proof, directory, worker=None):
     try:
         receipt = json.loads((directory / "linux-preflight.json").read_bytes())
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -259,11 +329,12 @@ def checked_preflight(plan, layout, proof, directory):
     observed = receipt.get("observedAt")
     expires = receipt.get("expiresAt")
     now = int(time.time())
+    worker = worker_bytes() if worker is None else worker
     if (receipt.get("kind") != "resize-hfs.linux-preflight.v1" or
             receipt.get("planID") != layout["planID"] or
             receipt.get("planSHA256") != document_sha(plan) or
             receipt.get("proofSHA256") != document_sha(proof) or
-            receipt.get("workerSHA256") != sha(WORKER.read_bytes()) or
+            receipt.get("workerSHA256") != sha(worker) or
             type(observed) is not int or type(expires) is not int or
             expires != observed + PREFLIGHT_MAX_AGE or not observed <= now <= expires):
         raise ValueError("Run a fresh Linux recovery preflight for this plan and native proof.")
@@ -271,21 +342,33 @@ def checked_preflight(plan, layout, proof, directory):
     return receipt
 
 
-def apply(remote, plan, layout, directory, confirm):
+def admit_apply(plan, layout, directory, confirm, worker=None):
     intent = directory / "write-intent.json"
     if intent.exists():
         raise FileExistsError("A write intent already exists. Read both copies with status.")
+    worker = worker_bytes() if worker is None else worker
     proof = checked_proof(plan, layout, directory)
-    receipt = checked_preflight(plan, layout, proof, directory)
+    receipt = checked_preflight(plan, layout, proof, directory, worker)
     if confirm != layout["planID"]:
         raise ValueError("Use the exact plan ID from review to approve the offline write.")
+    return proof, receipt, worker
+
+
+def dispatch_apply(remote, plan, layout, directory, confirm, proof, receipt, worker,
+                   expected_identity=None):
+    intent = directory / "write-intent.json"
     persist(intent, {"plan":plan, "planID":confirm, "proof":proof, "preflight":receipt,
                      "submittedAt":int(time.time())})
-    result = run_linux(remote, plan, proof, "apply")
+    result = run_linux(remote, plan, proof, "apply", worker, expected_identity)
     if result.get("pair") != "proposed" or result.get("headerSHA256") != [sha(decoded(plan["after"],BLOCK))]*2:
         raise ValueError("The Linux readback differs from the approved pair. Use status.")
     persist(directory / "recovery-readback.json", result)
     return result
+
+
+def apply(remote, plan, layout, directory, confirm):
+    proof, receipt, worker = admit_apply(plan, layout, directory, confirm)
+    return dispatch_apply(remote, plan, layout, directory, confirm, proof, receipt, worker)
 
 
 def verify_mounted(session, plan, layout, directory):

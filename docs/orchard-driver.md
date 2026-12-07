@@ -1,77 +1,144 @@
 # Orchard external driver protocol
 
-Orchard invokes Resize HFS through a versioned JSON Lines interface. A release
-bundle exposes the entry point as:
+Orchard invokes Resize HFS through a versioned JSON Lines interface:
 
 ```sh
 resize-hfs driver --protocol 1 --request -
 ```
 
-Standard output contains protocol events only. Diagnostics use standard error.
-Each nonempty input line contains one request. The process accepts more than one
-request and flushes every event as it is written. Exit status 0 means each
-request ended in `ok` or `needs-action`. Exit status 1 means at least one request
-was rejected, failed or stopped for inspection.
+Standard output carries protocol events. Diagnostics use standard error. Each
+nonempty input line contains one request. The process flushes every event before
+reading the next request. Exit status 0 means every request ended in `ok` or
+`needs-action`. Exit status 1 covers rejected, failed and inspection-blocked
+requests.
 
 ## Request
 
 ```json
-{"protocol":1,"operation":"ios-plan","run_id":"install-01","target":{"ecid":"0x0123456789ab","board":"p105","product":"iPad2,5","build":"13G36","capacity_bytes":64000000000},"records_directory":"/private/var/tmp/orchard-resize","target_bytes":42949672960,"ssh":{"alias":"p105-ios","config":"/private/var/tmp/orchard-ssh-config"},"environment":"ios"}
+{"protocol":1,"operation":"ios-plan","run_id":"install-01","target":{"ecid":"0x123456789abc","board":"p105","product":"iPad2,5","build":"13G36","capacity_bytes":64000000000},"records_directory":"/private/var/tmp/orchard-resize","target_bytes":42949672960,"ssh":{"alias":"p105-ios","config":"/private/var/tmp/orchard-ssh-config"},"environment":"ios"}
 ```
 
 `protocol`, `operation`, `run_id`, `target` and `records_directory` are required.
-The run identifier is safe for use as a directory name. The records path must be
-absolute, owned by the current user and mode 0700. A request that carries SSH
-uses a configured alias and may name an absolute regular OpenSSH configuration
-file. Authentication material remains in the calling process or its SSH agent.
+The ECID uses canonical lowercase hexadecimal with a `0x` prefix. The records
+path must be absolute, current-user owned and mode 0700. Protocol 1 qualifies a
+64,000,000,000-byte P105 running iOS build 13G36. Its Data target is
+42,949,672,960 bytes.
+
+Live operations carry `ssh.alias` and an absolute `ssh.config`. The config must
+be a current-user regular file without group or world write access. `Include`
+and `Match` directives are refused, including their equals forms. Before any
+live work, the driver writes the captured bytes to a content-addressed mode-0400
+file in private transaction state. It checks that digest again at the mutation
+gate. The original path can change after request admission without changing the
+transport used by the operation. The current UID owns the ledger and forms the
+local state and transport trust boundary.
 
 The optional fields are `target_bytes`, `plan_id`, `ticket`, `ssh` and
-`environment`. A ticket is an absolute path to the exported recovery JSON.
-Mutation requests carry the reviewed lowercase SHA-256 `plan_id`. The driver
-rejects password, passphrase, private-key, token, secret and credential fields
-at every nesting level.
+`environment`. Mutation requests carry the reviewed lowercase SHA-256
+`plan_id`. A ticket path names the exported recovery JSON. The driver opens the
+ticket once without following a final symlink, reads bounded bytes from that
+descriptor and uses those frozen bytes for every later plan check and receipt.
+Credential-shaped request fields are rejected at every nesting level.
+
+## Operations
 
 Protocol 1 supports `ios-plan`, `ios-shrink`, `native-prove`,
-`linux-preflight`, `linux-apply`, `ios-verify` and `status`. The current release
-qualifies a 64,000,000,000-byte P105 running iOS 9.3.5 build 13G36. Its Data
-target is 42,949,672,960 bytes.
+`linux-preflight`, `linux-apply`, `ios-verify` and `status`.
 
-`ios-plan` inspects the mounted device and returns its reviewed plan.
-`ios-shrink` submits that plan to the mounted HFS worker. When the recovery
-ticket has not arrived, the terminal status asks Orchard to collect it.
+`ios-plan` returns the mounted worker's reviewed plan. `ios-shrink` recomputes
+that plan in the same iOS session and publishes its stable intent immediately
+before `session start-bound`. That native helper reads the platform ECID and
+starts the resize in one device process. A missing or different ECID exits
+before the journal or kernel resize path. The accepted asynchronous reply has
+schema version 1, state `submitted` and the matching plan ID. A successful
+submission without an exported ticket returns `needs-action` with
+`collect-ticket`.
+
 `native-prove` runs the read-only native recovery checks. `linux-preflight`
-checks the offline proof and both partition-table copies. `linux-apply` writes
-the reviewed pair through the recovery transaction. `ios-verify` checks the
-mounted result. `status` reads durable records and can query either the iOS
-journal or Linux media.
+checks the native proof and both table copies. `linux-apply` validates the
+frozen ticket, protected recovery identity, native proof and fresh preflight
+before publishing its stable intent. Preflight hashes the exact bounded Linux
+worker byte string it executes. Apply captures one immutable worker buffer,
+matches it to that receipt, and carries the same bytes across the stable gate
+into the pair-write command. The final Linux command opens and validates the
+protected identity record, compares its profile, ECID and admitted boot ID,
+then executes the frozen worker bytes in that same Python process. A changed
+unit cannot reach the worker. `ios-verify` checks the mounted result.
+
+`status` reads durable records and can query the iOS journal or Linux header
+pair. Every status request runs again, even when its run ID already has a
+receipt. The newly generated terminal replaces the prior status receipt after
+its digest and bindings validate. A per-run process lock covers live status
+observation through receipt publication, so a slower older observation cannot
+replace a newer one.
+
+## Unit identity
+
+iOS and native recovery read exactly one eight-byte little-endian
+`IODeviceTree:/chosen` `unique-chip-id`. Its integer must equal `target.ecid`.
+Product type and build remain separate mounted-iOS checks.
+
+Linux recovery returns `/run/orchard/identity.json` through one bounded fixed
+command. The remote command opens the path without following a final symlink
+and reports its file metadata with its bytes. Admission requires a root-owned
+regular file at mode 0600 whose JSON has exactly `profile`, `ecid` and
+`boot_id`. The profile is `p105ap`, the ECID is an integer equal to the target,
+and the boot ID is a canonical UUID.
+
+The P105 recovery bundle publishes this record before its storage fence and
+before SSH or USB. Its producer binds the host-selected DFU ECID from the
+protected one-boot add-on to the canonical P105AP profile and current boot ID.
+A readable malformed or conflicting ADT stops publication. Resize HFS consumes
+the protected record and does not infer an ECID from model, capacity or an SSH
+alias.
 
 ## Events and receipts
 
 A validated request first emits `resize-hfs.driver.event.v1` with status
-`running`. One `resize-hfs.driver.terminal.v1` event follows. Its status is one
+`running`. One `resize-hfs.driver.terminal.v1` follows. Terminal status is one
 of `ok`, `needs-action`, `blocked-inspection` or `failed`.
 
-Every terminal event includes the target identity, request digest, plan and
-ticket digests when available, mutation count, retry policy and a receipt
-digest. The ticket digest is captured before dispatch, so the receipt names the
-bytes used by the operation. To check `receipt_sha256`, remove that field and
-SHA-256 the remaining object encoded as sorted, compact JSON.
+Terminal receipts bind the target, operation, request digest, plan ID, frozen
+ticket and SSH-config digests, observed unit identity, stable ledger key,
+intent receipt, dispatch state and mutation count. `dispatch_state` is
+`not-started`, `possible`, `reported` or `replayed`. To verify
+`receipt_sha256`, remove that field and hash the remaining object as sorted,
+compact JSON.
 
-A malformed request still receives a terminal event. Its target, run and
-operation fields are null, while `request_sha256` binds the rejected input line.
-The diagnostic message is also sent to standard error. Request content is never
-copied into that event.
+A malformed input line receives a terminal event whose target, run and
+operation fields are null. A validated request keeps those fields through
+handler and persistence failures. Once an intent may have reached durable
+storage, every uncertain outcome uses `blocked-inspection`, mutation count 1
+and dispatch state `possible`.
 
-## Recovery boundary
+## Stable mutation ledger
 
-Before `ios-shrink` or `linux-apply`, the driver durably publishes an intent.
-An interrupted mutation returns `blocked-inspection`. Repeating the same
-request returns that receipt. Orchard proceeds through `status`, which can
-inspect local receipts, the iOS journal or the Linux header pair. A durable
-intent without a terminal receipt also stops at this boundary. The driver does
-not replay it.
+Caller receipts live below `records_directory/driver/ECID/RUN_ID/`. Mutation
+replay protection lives below the actual user's fixed state directory:
 
-The records tree is private to the current user. It stores normalized device
-identity, request digests and operation receipts under
-`driver/ECID/RUN_ID/`. Reuse of a run and operation returns the saved terminal
-only after its digest and request binding pass validation.
+```text
+~/.local/state/resize-hfs/driver-v1/ECID/OPERATION/PLAN_ID/
+```
+
+The mutation key binds protocol, target, operation, plan ID and target byte
+count. It excludes `run_id` and `records_directory`, so changing either value
+cannot authorize another dispatch. A stable terminal produces a fresh caller
+receipt with dispatch state `replayed`. Current ticket bytes still receive
+deterministic plan admission before that replay result is returned. The replay
+receipt carries the saved operation evidence and names its stable receipt.
+
+Before the mutation gate, the driver creates each fixed-ledger directory at
+mode 0700 and fsyncs every directory from its durable anchor through the plan
+directory. Intent publication then links and fsyncs its complete record in that
+durable plan directory. Caller and ticket-plan directory entries receive the
+same parent and directory fsync treatment. Process locks protect receipt
+replacement. The atomic stable-intent link chooses one mutation dispatcher;
+a concurrent loser cannot replace a reported caller receipt with weaker
+inspection evidence.
+
+A stable intent without a valid terminal requires media inspection. Stable
+terminal write failure after dispatch first writes a complete plan-bound
+inspection receipt under the caller's durable records. That receipt keeps the
+known device result. The driver then emits it to standard output and writes a
+diagnostic to standard error. Caller receipt write failure follows the same
+result-preserving rule. Automatic mutation retry is always false.

@@ -23,7 +23,7 @@ static const char journal_name[] = ".resize-hfs-data-v1";
 static const char done_name[] = ".resize-hfs-data-done-v1";
 static const char usage[] =
     "resize-hfs inspect | headers | plan --data-size 40GiB | apply PLAN_ID | status [PLAN_ID] | verify PLAN_ID | done PLAN_ID\n"
-    "resize-hfs session plan BYTES | session start|apply BYTES PLAN_ID | session status | session stop|verify|result|done PLAN_ID\n";
+    "resize-hfs session plan BYTES | session start|apply BYTES PLAN_ID | session start-bound BYTES PLAN_ID ECID | session status | session stop|verify|result|done PLAN_ID\n";
 
 struct receipt {
     char id[P105_ID_LENGTH + 1];
@@ -35,6 +35,17 @@ struct receipt {
 
 static int valid_id(const char *id) {
     return strlen(id) == P105_ID_LENGTH && strspn(id, "0123456789abcdef") == P105_ID_LENGTH;
+}
+
+static int parse_ecid(const char *text, uint64_t *value) {
+    size_t length = strlen(text);
+    if (!length || length > 16 || text[0] == '0' || strspn(text, "0123456789abcdef") != length)
+        return 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(text, &end, 16);
+    if (!parsed || !end || *end) return 0;
+    *value = (uint64_t)parsed;
+    return (unsigned long long)*value == parsed;
 }
 
 static int write_all(int fd, const void *bytes, size_t size) {
@@ -274,6 +285,17 @@ static int command(const char *action, const char *wanted, int mount_fd, int dir
 int main(int argc, char **argv, char **environment) {
     if (argc == 2 && !strcmp(argv[1], "--help")) { fputs(usage, stdout); return 0; }
     if (argc == 2 && !strcmp(argv[1], "inspect")) return inspect_mounted();
+    int bound_start = argc == 6 && !strcmp(argv[1], "session") &&
+        !strcmp(argv[2], "start-bound") && valid_id(argv[4]);
+    if (bound_start) {
+        uint64_t expected = 0, observed = 0;
+        if (!parse_ecid(argv[5], &expected) || !read_platform_ecid(&observed) || observed != expected) {
+            fputs("The device ECID differs from the bound resize request.\n", stderr);
+            return 1;
+        }
+        argv[2] = "start";
+        argc = 5;
+    }
     int headers = argc == 2 && (!strcmp(argv[1], "headers") || !strcmp(argv[1], "layout-headers"));
     int session = argc >= 3 && !strcmp(argv[1], "session");
     int plan = argc == 4 && !strcmp(argv[1], "plan") && !strcmp(argv[2], "--data-size") &&
