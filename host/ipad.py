@@ -12,6 +12,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,31 +53,74 @@ class Session:
     def command(self, command, **kwargs):
         return run(["ssh", "-T", *self.options, self.peer, command], **kwargs)
 
-    def sftp(self, commands):
+    def sftp(self, commands, **options):
         run(["sftp", "-q", *self.options, "-b", "-", self.peer], input=commands.encode(),
-            stdout=subprocess.DEVNULL)
+            stdout=subprocess.DEVNULL, **options)
+
+
+def select_device(udid):
+    found = [serial for _, serial in usbmux.devices() if udid is None or serial == udid]
+    if len(found) != 1 or not re.fullmatch(r"[A-Fa-f0-9-]{12,64}", found[0]):
+        raise ValueError("Select one connected USB iPad, using --udid if needed.")
+    return found[0]
+
+
+def ssh_options(udid, socket):
+    proxy = Path(__file__).with_name("usbmux.py").resolve()
+    # OpenSSH expands percent tokens even in quoted ProxyCommand arguments.
+    command = shlex.join([sys.executable, str(proxy), "proxy", "22", udid]).replace("%", "%%")
+    return ["-F", "/dev/null", "-o", f"ProxyCommand={command}", "-o", "HostKeyAlgorithms=+ssh-rsa",
+            "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
+            "-o", "ControlPath=" + str(socket)]
+
+
+PEER = "root@resize-hfs-restored-p105"
+
+
+def private_directory(directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError(f"The directory {directory} must belong to you and have mode 0700.")
+    return directory
+
+
+def control_socket(udid):
+    directory = private_directory(ROOT / ".local/ssh")
+    return directory / hashlib.sha256(udid.encode()).hexdigest()[:12]
+
+
+def login(udid):
+    udid = select_device(udid)
+    socket = control_socket(udid)
+    opts = ssh_options(udid, socket)
+    if subprocess.run(["ssh", *opts, "-O", "check", PEER], capture_output=True).returncode:
+        run(["ssh", *opts, "-o", "ControlPersist=30m", "-MNf", PEER])
+    print("USB login ready. OpenSSH closes the connection after 30 idle minutes.")
+    log = socket.with_suffix(".exports.log")
+    with log.open("ab") as output:
+        subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()),
+                          "--udid", udid, "receive-exports"], stdin=subprocess.DEVNULL,
+                         stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+    print("The Mac is ready to receive recovery plans over USB.")
 
 
 @contextmanager
 def connection(udid):
-    found = [serial for _, serial in usbmux.devices() if udid is None or serial == udid]
-    if len(found) != 1 or not re.fullmatch(r"[A-Fa-f0-9-]{12,64}", found[0]):
-        raise ValueError("Select one connected USB iPad, using --udid if needed.")
-    proxy = Path(__file__).with_name("usbmux.py").resolve()
-    # OpenSSH expands percent tokens even in quoted ProxyCommand arguments.
-    command = shlex.join([sys.executable, str(proxy), "proxy", "22", found[0]]).replace("%", "%%")
+    udid = select_device(udid)
     with tempfile.TemporaryDirectory(prefix="p105-", dir="/tmp") as directory:
-        opts = ["-F", "/dev/null", "-o", f"ProxyCommand={command}", "-o", "HostKeyAlgorithms=+ssh-rsa",
-                "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
-                "-o", "ControlPath=" + directory + "/ssh"]
-        peer = "root@resize-hfs-restored-p105"
-        run(["ssh", *opts, "-MNf", peer])
+        opts = ssh_options(udid, control_socket(udid))
+        shared = subprocess.run(["ssh", *opts, "-O", "check", PEER], capture_output=True).returncode == 0
+        if not shared:
+            opts = ssh_options(udid, Path(directory) / "ssh")
+            run(["ssh", *opts, "-MNf", PEER])
         try:
             yield Session(opts + ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"],
-                          peer, Path(directory))
+                          PEER, Path(directory))
         finally:
-            subprocess.run(["ssh", *opts, "-O", "exit", peer], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
+            if not shared:
+                subprocess.run(["ssh", *opts, "-O", "exit", PEER], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
 
 
 def sftp_path(path):
@@ -280,6 +324,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--udid", help="select among multiple USB devices")
     sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("login", help="open a private, reusable USB SSH session from your terminal")
+    sub.add_parser("receive-exports", help="receive recovery plans in this terminal using a USB login")
     sub.add_parser("install-reader", help="install the archived device-tested inspection CLI")
     sub.add_parser("install", help="install the local build or archived hardware-tested resize CLI")
     sub.add_parser("prepare", help="install the resize CLI and save an independently checked Data plan")
@@ -290,6 +336,13 @@ def main():
     for action in ("apply", "verify"):
         sub.add_parser(action).add_argument("plan_id", metavar="PLAN_ID")
     args = parser.parse_args()
+    if args.action == "login":
+        login(args.udid)
+        return
+    if args.action == "receive-exports":
+        from recovery_export import watch
+        watch(args.udid)
+        return
     if hasattr(args, "plan_id") and not re.fullmatch(r"[0-9a-f]{64}", args.plan_id):
         parser.error("PLAN_ID must be the 64-digit ID printed by plan.")
     if args.action in ("prepare", "test-resize", "plan", "apply", "verify") and not HOST_CLI.is_file():

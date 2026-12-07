@@ -163,6 +163,36 @@ def parse_providers(df_bytes, ioreg_bytes):
         raise ValueError("Unreadable IOMedia archive") from error
     system_name, system_bytes = mounts["/"]
     data_name, data_bytes = mounts["/private/var"]
+    return _bind(archive, system_name, data_name, system_bytes, data_bytes)
+
+
+def offline_providers(archive, system_uuid, data_uuid):
+    """Resolve unmounted IOMedia by the two UUIDs from the reviewed header."""
+    if not isinstance(archive, list) or len(archive) > 8192:
+        raise ValueError("Invalid offline IOService archive")
+    names = {}
+    stack = list(archive)
+    visited = 0
+    while stack:
+        node = stack.pop()
+        visited += 1
+        if not isinstance(node, dict) or visited > 8192:
+            raise ValueError("Invalid offline IOService archive")
+        uid = str(node.get("UUID", "")).lower()
+        if uid in (system_uuid, data_uuid):
+            if uid in names or not DISK.fullmatch(str(node.get("BSD Name", ""))):
+                raise ValueError("Ambiguous offline media identity")
+            names[uid] = node["BSD Name"]
+        children = node.get("IORegistryEntryChildren", [])
+        if not isinstance(children, list) or visited + len(stack) + len(children) > 8192:
+            raise ValueError("Invalid offline IOService children")
+        stack.extend(children)
+    if set(names) != {system_uuid, data_uuid}:
+        raise ValueError("The reviewed HFS slices are missing in recovery")
+    return _bind(archive, names[system_uuid], names[data_uuid], None, None)
+
+
+def _bind(archive, system_name, data_name, system_bytes, data_bytes):
     paths = _media_paths(archive, [system_name, data_name])
     system_path, data_path = paths[system_name], paths[data_name]
     # P105 exposes the physical medium, the virtual LwVM medium, and its slices.

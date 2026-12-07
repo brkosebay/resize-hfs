@@ -19,6 +19,7 @@ jobs:
       - run: swift --version && swift test -j 2
       - run: python3 Tests/test_cli.py -v
       - run: python3 -m unittest discover -s host -p test_ipad.py -v
+      - run: python3 -m unittest discover -s host -p test_recovery.py -v
       - name: Check out Orchard's Python allocator
         uses: actions/checkout@v4
         with:
@@ -71,3 +72,4 @@ jobs:
           python-version: '3.9'
       - run: python -m unittest discover -s lab/tests -v
       - run: python -m unittest discover -s device/ios9 -v
+      - run: python -m unittest discover -s host -p test_recovery.py -v

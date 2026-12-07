@@ -31,13 +31,13 @@ def checked_identity(identity):
         raise CaptureError("This capture targets iPad2,5 on build 13G36")
 
 
-def bounded_output(arguments, limit, operation):
+def bounded_output(arguments, limit, operation, timeout=20):
     """Bound both streams while the command is running, including a stuck SSH peer."""
     with subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as child:
         try:
             stdout, stderr = bytearray(), bytearray()
-            deadline = time.monotonic() + 20
+            deadline = time.monotonic() + timeout
             with selectors.DefaultSelector() as selector:
                 selector.register(child.stdout, selectors.EVENT_READ, (stdout, limit))
                 selector.register(child.stderr, selectors.EVENT_READ, (stderr, 8192))
