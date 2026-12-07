@@ -13,6 +13,7 @@ from pathlib import Path
 import platform
 import re
 import stat
+import subprocess
 import sys
 from typing import Optional
 
@@ -439,6 +440,68 @@ def source_files(source: Path) -> list[tuple[str, int, bytes]]:
     return result
 
 
+def revision_source_files(
+    source: Path, repository_name: str, revision: str
+) -> list[tuple[str, int, bytes]]:
+    files = source_files(source)
+    try:
+        source = source.resolve(strict=True)
+    except OSError as error:
+        raise ValueError("public native-provider source directory is unavailable") from error
+
+    def git(arguments: list[str]) -> bytes:
+        try:
+            completed = subprocess.run(
+                ["git", "-C", str(source), *arguments],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ValueError(
+                "public native-provider source revision cannot be verified"
+            ) from error
+        require(
+            completed.returncode == 0,
+            "public native-provider source revision cannot be verified",
+        )
+        return completed.stdout
+
+    try:
+        repository = Path(git(["rev-parse", "--show-toplevel"]).decode().strip()).resolve()
+        relative_source = source.relative_to(repository)
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ValueError(
+            "public native-provider source is outside its repository"
+        ) from error
+    origin = git(["config", "--get", "remote.origin.url"]).decode("utf-8").strip()
+    require(
+        origin
+        in {
+            f"https://github.com/{repository_name}",
+            f"https://github.com/{repository_name}.git",
+            f"git@github.com:{repository_name}.git",
+            f"ssh://git@github.com/{repository_name}.git",
+        },
+        "public native-provider source repository differs",
+    )
+    resolved = git(["rev-parse", "--verify", f"{revision}^{{commit}}"])
+    require(
+        resolved.decode("ascii").strip() == revision,
+        "public native-provider source revision is not an exact commit",
+    )
+    for relative, _mode, raw in files:
+        repository_path = (relative_source / relative).as_posix()
+        committed = git(["cat-file", "blob", f"{revision}:{repository_path}"])
+        require(
+            committed == raw,
+            f"public recipe source differs from revision: {relative}",
+        )
+    return files
+
+
 def host_identity(
     system: Optional[str], machine: Optional[str]
 ) -> tuple[str, str, str]:
@@ -522,7 +585,7 @@ def archive(
         and REVISION.fullmatch(revision) is not None,
         "public native-provider source identity is invalid",
     )
-    files = source_files(source)
+    files = revision_source_files(source, repository, revision)
     host_platform, system, machine = host_identity(host_system, host_machine)
     by_path = {path: raw for path, _, raw in files}
     manifest = {

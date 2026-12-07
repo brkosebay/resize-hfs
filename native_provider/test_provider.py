@@ -122,6 +122,47 @@ def inventory(root: Path):
     return result
 
 
+def committed_provider_source(root: Path) -> tuple[Path, str]:
+    repository = root / "repository"
+    source = repository / "native_provider"
+    for relative, mode in package.FILES:
+        write(source / relative, (HERE / relative).read_bytes(), mode)
+    command(["/usr/bin/git", "init", "-q", repository])
+    command(
+        [
+            "/usr/bin/git",
+            "-C",
+            repository,
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/shaynelegault/resize-hfs.git",
+        ]
+    )
+    command(["/usr/bin/git", "-C", repository, "add", "native_provider"])
+    command(
+        [
+            "/usr/bin/git",
+            "-C",
+            repository,
+            "-c",
+            "user.name=Native Provider Test",
+            "-c",
+            "user.email=native-provider@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "test source",
+        ]
+    )
+    revision = command(
+        ["/usr/bin/git", "-C", repository, "rev-parse", "HEAD"]
+    ).stdout.decode("ascii").strip()
+    return source, revision
+
+
 def recipe_document(pins: dict) -> dict:
     return {
         "kind": "resize-hfs.native-recipe.v1",
@@ -419,20 +460,22 @@ class PublicBundleTests(unittest.TestCase):
         return result
 
     def test_public_bundle_matches_tools_tar_and_is_deterministic(self) -> None:
-        first, receipt = package.archive(
-            HERE,
-            "shaynelegault/resize-hfs",
-            "a" * 40,
-            "darwin",
-            "arm64",
-        )
-        second, second_receipt = package.archive(
-            HERE,
-            "shaynelegault/resize-hfs",
-            "a" * 40,
-            "darwin",
-            "arm64",
-        )
+        with tempfile.TemporaryDirectory() as temporary:
+            source, revision = committed_provider_source(Path(temporary))
+            first, receipt = package.archive(
+                source,
+                "shaynelegault/resize-hfs",
+                revision,
+                "darwin",
+                "arm64",
+            )
+            second, second_receipt = package.archive(
+                source,
+                "shaynelegault/resize-hfs",
+                revision,
+                "darwin",
+                "arm64",
+            )
         self.assertEqual(first, second)
         self.assertEqual(receipt, second_receipt)
         self.assertEqual(first[:8], bytes.fromhex("1f8b080000000000"))
@@ -473,6 +516,40 @@ class PublicBundleTests(unittest.TestCase):
             },
         )
         self.assertEqual(manifest["security"]["distribution"], "recipe-only")
+
+    def test_packaging_rejects_nonexistent_revision_and_changed_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source, revision = committed_provider_source(Path(temporary))
+            with self.assertRaisesRegex(
+                ValueError, "source revision cannot be verified"
+            ):
+                package.archive(
+                    source,
+                    "shaynelegault/resize-hfs",
+                    "0" * 40,
+                    "darwin",
+                    "arm64",
+                )
+            with self.assertRaisesRegex(ValueError, "source repository differs"):
+                package.archive(
+                    source,
+                    "example/resize-hfs",
+                    revision,
+                    "darwin",
+                    "arm64",
+                )
+            launcher = source / "bin/launch-native"
+            write(launcher, launcher.read_bytes() + b"\n", 0o755)
+            with self.assertRaisesRegex(
+                ValueError, "public recipe source differs from revision"
+            ):
+                package.archive(
+                    source,
+                    "shaynelegault/resize-hfs",
+                    revision,
+                    "darwin",
+                    "arm64",
+                )
 
     def test_native_identity_window_matches_qualified_receipt(self) -> None:
         endpoint = package.LAUNCH_DESCRIPTION["native_endpoint"]
