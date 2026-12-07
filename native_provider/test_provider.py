@@ -395,8 +395,7 @@ class MaterializerTests(unittest.TestCase):
         )
         self.assertEqual(completed.stdout, b"")
         description = json.loads(command([LAUNCHER, "--describe"]).stdout)
-        self.assertEqual(description["route"]["name"], "p105-resize-native")
-        self.assertFalse(description["automatic_retry"])
+        self.assertEqual(description, package.LAUNCH_DESCRIPTION)
 
 
 class PublicBundleTests(unittest.TestCase):
@@ -465,7 +464,50 @@ class PublicBundleTests(unittest.TestCase):
         )
         self.assertEqual(manifest["host"]["platform"], "darwin-arm64")
         self.assertEqual(manifest["recipe"]["path"], "recipe/p105-13G36.json")
+        self.assertEqual(
+            manifest["launcher"],
+            {
+                "path": "bin/launch-native",
+                "protocol": 2,
+                "description": package.LAUNCH_DESCRIPTION,
+            },
+        )
         self.assertEqual(manifest["security"]["distribution"], "recipe-only")
+
+    def test_native_identity_window_matches_qualified_receipt(self) -> None:
+        endpoint = package.LAUNCH_DESCRIPTION["native_endpoint"]
+        self.assertEqual(endpoint["proof_clock"], "host-unix-seconds")
+        self.assertNotIn("boottime_command", endpoint)
+        # orchard-hfs-install-v1/events/037-native-recovery-verified.json
+        bootx_at = 1_796_310_184
+        keyed_endpoint_at = 1_796_310_480
+        self.assertEqual(keyed_endpoint_at - bootx_at, 296)
+        self.assertLessEqual(
+            keyed_endpoint_at - bootx_at,
+            endpoint["bootx_to_keyed_endpoint_seconds_maximum"],
+        )
+
+    def test_native_entry_matches_direct_ibec_receipt(self) -> None:
+        entry = package.LAUNCH_DESCRIPTION["entry"]
+        self.assertEqual(
+            entry["kloader"],
+            {
+                "member": "inputs/kloader",
+                "bytes": 52_064,
+                "sha256": "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132",
+            },
+        )
+        self.assertEqual(entry["payload"]["role"], "native-recovery-ibec")
+        self.assertEqual(entry["payload"]["member"], "inputs/iBEC.raw")
+        self.assertEqual(entry["payload"]["bytes"], 282_624)
+        self.assertEqual(
+            entry["payload"]["sha256"],
+            "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9",
+        )
+        self.assertEqual(entry["manual_cable_reconnects"], 1)
+        self.assertEqual(entry["identity"]["mode"], "recovery")
+        self.assertNotIn("enter-kdfu", package.LAUNCH_DESCRIPTION["operations"])
+        self.assertNotIn("send-ibec", package.LAUNCH_DESCRIPTION["operations"])
 
 
 class QualifiedInputTests(unittest.TestCase):
