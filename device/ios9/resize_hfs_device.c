@@ -31,7 +31,8 @@ static int valid_volume(const struct mounted_volume *volume) {
     // HFS volume headers store the allocation block count in a 32-bit field.
     return partition_name(volume->bsd_name) && volume->registry_id != 0 &&
         volume->block_bytes >= 512 && !(volume->block_bytes & (volume->block_bytes - 1)) &&
-        volume->blocks > 0 && volume->blocks <= UINT32_MAX && volume->free_blocks <= volume->blocks &&
+        volume->blocks > 0 && volume->blocks <= UINT32_MAX &&
+        volume->available_blocks <= volume->free_blocks && volume->free_blocks <= volume->blocks &&
         volume->blocks * volume->block_bytes <= volume->provider_bytes;
 }
 
@@ -45,9 +46,9 @@ static int same_mount(const struct mounted_volume *a, const struct mounted_volum
 static void print_volume(const struct mounted_volume *volume) {
     unsigned long long block = volume->block_bytes;
     printf("{\"bsdName\":\"%s\",\"filesystemType\":\"hfs\",\"blockBytes\":%u,"
-           "\"filesystemBytes\":%llu,\"filesystemFreeBytes\":%llu,\"providerBytes\":%llu}",
+           "\"filesystemBytes\":%llu,\"filesystemFreeBytes\":%llu,\"filesystemAvailableBytes\":%llu,\"providerBytes\":%llu}",
            volume->bsd_name, volume->block_bytes, volume->blocks * block,
-           volume->free_blocks * block, (unsigned long long)volume->provider_bytes);
+           volume->free_blocks * block, volume->available_blocks * block, (unsigned long long)volume->provider_bytes);
 }
 
 int inspect_mounted(void) {

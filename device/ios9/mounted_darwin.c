@@ -67,5 +67,6 @@ int read_mounted_volume(const char *path, struct mounted_volume *volume) {
     volume->block_bytes = fs.f_bsize;
     volume->blocks = fs.f_blocks;
     volume->free_blocks = fs.f_bfree;
+    volume->available_blocks = fs.f_bavail;
     return media_geometry(volume);
 }

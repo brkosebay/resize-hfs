@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "data_resize.h"
+#include "layout.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -73,35 +74,71 @@ static int valid_pair(const struct data_headers *h) {
         little(system + 40, 8) <= little(data + 32, 8) && valid_map(p + 0x800);
 }
 
-int check_data_layout(const struct data_snapshot *s) {
-    if (!valid_pair(&s->headers)) {
-        fputs("The physical LwVM pair or ownership map does not match the two-partition P105 profile.\n", stderr);
-        return 0;
-    }
+static int checked_volume(const struct data_snapshot *s, int for_resize, size_t copies_required) {
     const unsigned char *primary = s->headers.hfs;
     const unsigned char *copies[] = {primary, s->headers.alternate, s->headers.provider_alternate};
     if (!memcmp(primary + 104, (unsigned char[8]){0}, 8)) {
         fputs("Data lacks a persistent HFSX volume identity.\n", stderr);
         return 0;
     }
-    if (s->filesystem_bytes != P105_DATA_BYTES && s->filesystem_bytes != P105_TARGET_BYTES) {
-        fputs("Data is outside the measured starting and target sizes.\n", stderr);
+    if (for_resize && (s->filesystem_bytes > P105_DATA_BYTES || s->filesystem_bytes < P105_TARGET_BYTES)) {
+        fputs("Data is outside the P105 filesystem range.\n", stderr);
         return 0;
     }
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < copies_required; ++i) {
         const unsigned char *h = copies[i];
         uint32_t attributes = be32(h + 4);
         // Journaled HFSX with content protection. The clean-unmount bit and free counters can change live.
-        if (be32(h) != UINT32_C(0x48580005) || (attributes & 0x40002000) != 0x40002000 ||
-            (attributes & 0x00008880) || be32(h + 40) != P105_BLOCK ||
-            (uint64_t)be32(h + 44) * P105_BLOCK != s->filesystem_bytes ||
+        uint32_t block = be32(h + 40);
+        if (be32(h) != be32(primary) || (be32(h) != UINT32_C(0x48580005) && be32(h) != UINT32_C(0x482b0004)) ||
+            (for_resize && (be32(h) != UINT32_C(0x48580005) || (attributes & 0x40002000) != 0x40002000 ||
+                (attributes & 0x00008880) || block != P105_BLOCK)) ||
+            block < 512 || (block & (block-1)) || block != be32(primary + 40) ||
+            (uint64_t)be32(h + 44) * block != s->filesystem_bytes ||
             be32(h + 48) > be32(h + 44) || memcmp(h + 16, primary + 16, 4) ||
             memcmp(h + 104, primary + 104, 8)) {
             fputs("Data's primary, filesystem-end and provider-end HFSX headers must match its mounted geometry and identity.\n", stderr);
             return 0;
         }
     }
-    return s->free_bytes <= s->filesystem_bytes;
+    return s->available_bytes <= s->free_bytes && s->free_bytes <= s->filesystem_bytes;
+}
+
+int check_layout_inspection(const struct data_snapshot *s) {
+    struct layout layout;
+    const char *issue = layout_read(s->headers.primary, s->headers.backup, &layout);
+    if (issue) { fprintf(stderr,"%s\n",issue); return 0; }
+    const struct partition *data = &layout.parts[layout.data];
+    return data->end - data->begin == s->provider_bytes && s->filesystem_bytes <= s->provider_bytes &&
+        checked_volume(s, 0, s->filesystem_bytes == s->provider_bytes ? 3 : 2);
+}
+
+int check_session_layout(const struct data_snapshot *s, int expanding_provider) {
+    struct layout layout;
+    const char *issue = layout_read(s->headers.primary, s->headers.backup, &layout);
+    if (issue) { fprintf(stderr,"%s\n",issue); return 0; }
+    const struct partition *data = &layout.parts[layout.data];
+    if (!s->profile_mount || layout.media != P105_MEDIA_BYTES || layout.data != 1 ||
+        layout.chunk != P105_CHUNK_BYTES || !descriptor(layout.header + 0x200,"System",P105_SYSTEM_BYTES) ||
+        layout.parts[0].attributes || layout.parts[0].end > data->begin ||
+        data->attributes != UINT64_C(0x3000000000000) || data->end-data->begin != s->provider_bytes ||
+        s->provider_bytes < P105_TARGET_BYTES || s->filesystem_bytes > s->provider_bytes) {
+        fputs("Data differs from the P105 HFS resize profile.\n",stderr);
+        return 0;
+    }
+    return checked_volume(s, 1, expanding_provider && s->filesystem_bytes < s->provider_bytes ? 2 : 3);
+}
+
+int check_data_layout(const struct data_snapshot *s) {
+    if (s->filesystem_bytes != P105_DATA_BYTES && s->filesystem_bytes != P105_TARGET_BYTES) {
+        fputs("The one-step CLI requires its measured starting or target size.\n", stderr);
+        return 0;
+    }
+    if (!s->profile_mount || s->provider_bytes != P105_DATA_BYTES || !valid_pair(&s->headers)) {
+        fputs("The physical LwVM pair or ownership map differs from the measured full Data partition.\n",stderr);
+        return 0;
+    }
+    return checked_volume(s, 1, 3);
 }
 
 void data_plan_id(const struct data_snapshot *s, char id[P105_ID_LENGTH + 1]) {

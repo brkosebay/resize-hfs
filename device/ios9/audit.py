@@ -39,10 +39,10 @@ MOUNTED_IMPORTS = {
 MOUNTED_COMPILER_IMPORTS = {'___stack_chk_fail', '___stack_chk_guard', '_memset'}
 DATA_IMPORTS = MOUNTED_IMPORTS | {
     '_CC_SHA256', '___error', '___stdoutp', '_close', '_ffsctl', '_fstat', '_fstatfs', '_fsync',
-    '_geteuid', '_ioctl', '_lstat', '_memcmp', '_open', '_openat', '_perror', '_posix_spawn_file_actions_addclose',
+    '_geteuid', '_fcntl', '_ioctl', '_lstat', '_memcmp', '_open', '_openat', '_perror', '_posix_spawn_file_actions_addclose',
     '_posix_spawn_file_actions_addopen', '_posix_spawn_file_actions_destroy', '_posix_spawn_file_actions_init',
     '_posix_spawnp', '_pread', '_setsid', '_signal', '_strlen', '_strspn', '_strtol',
-    '_waitpid', '_write',
+    '_waitpid', '_write', '_ftruncate', '_renameat', '_strtoull', '_time',
 }
 MAX_BYTES = 2 * 1024 * 1024
 
@@ -150,8 +150,13 @@ def audit_binary(path, runner=run_tool, mounted=False, data_cli=False):
                 'Mach-O header and otool command counts differ')
         undefined = runner('nm', '-u', '-j', path)
         if data_cli or mounted:
+            optional = MOUNTED_COMPILER_IMPORTS | OPTIONAL_LINKER_IMPORTS
+            if data_cli:
+                optional |= {'_snprintf', '___snprintf_chk', '___udivdi3', '___umoddi3'}
+                require(bool(set(undefined.splitlines()) & {'_snprintf', '___snprintf_chk'}),
+                        'Missing operation record formatter')
             names = imports(undefined, DATA_IMPORTS if data_cli else MOUNTED_IMPORTS,
-                            MOUNTED_COMPILER_IMPORTS | OPTIONAL_LINKER_IMPORTS)
+                            optional)
         else:
             names = imports(undefined)
         require(metadata(before) == metadata(os.fstat(fd)) == metadata(path.lstat()),

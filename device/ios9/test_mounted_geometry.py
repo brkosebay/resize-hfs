@@ -36,14 +36,21 @@ class MountedGeometry(unittest.TestCase):
         self.assertEqual(report['buildVersion'], '13G36')
         self.assertEqual(report['data'], {
             'bsdName': 'disk0s1s2', 'filesystemType': 'hfs', 'blockBytes': 4096,
-            'filesystemBytes': 40 << 30, 'filesystemFreeBytes': 20 * 4096,
+            'filesystemBytes': 40 << 30, 'filesystemFreeBytes': 20 * 4096, 'filesystemAvailableBytes': 19 * 4096,
             'providerBytes': 60_701_716_480,
         })
         self.assertEqual(report['system']['bsdName'], 'disk0s1s1')
         self.assertEqual(report['system']['filesystemBytes'], 2_716_160_000)
 
+    def test_free_blocks_can_all_be_reserved(self):
+        result = self.run_reader('inspect', scenario='unavailable')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)['data']
+        self.assertEqual(data['filesystemAvailableBytes'], 0)
+        self.assertGreater(data['filesystemFreeBytes'], 0)
+
     def test_incomplete_or_mixed_observations_produce_no_report(self):
-        for case in ['overflow', 'invalid_free', 'small_provider', 'not_partition', 'alias',
+        for case in ['overflow', 'invalid_free', 'invalid_available', 'small_provider', 'not_partition', 'alias',
                      'reopened', 'resized', 'missing_data', 'invalid_build']:
             with self.subTest(case=case):
                 result = self.run_reader('inspect', scenario=case)

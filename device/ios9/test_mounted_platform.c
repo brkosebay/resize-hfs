@@ -30,6 +30,9 @@ int read_mounted_volume(const char *path, struct mounted_volume *volume) {
     volume->free_blocks = data ? 19 : 4;
     volume->provider_bytes = data ? UINT64_C(60701716480) : UINT64_C(2716160000);
     if (data && reads == 4) ++volume->free_blocks;
+    volume->available_blocks = volume->free_blocks - 1;
+    if (data && scenario("unavailable")) volume->available_blocks = 0;
+    if (data && scenario("invalid_available")) volume->available_blocks = volume->free_blocks + 1;
     if (data && scenario("overflow")) volume->blocks = UINT64_MAX;
     if (data && scenario("invalid_free")) volume->free_blocks = volume->blocks + 1;
     if (data && scenario("small_provider")) volume->provider_bytes = 4096;

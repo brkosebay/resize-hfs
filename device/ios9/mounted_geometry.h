@@ -11,6 +11,7 @@ struct mounted_volume {
     uint32_t block_bytes;
     uint64_t blocks;
     uint64_t free_blocks;
+    uint64_t available_blocks;
     uint64_t provider_bytes;
     uint64_t registry_id;
 };

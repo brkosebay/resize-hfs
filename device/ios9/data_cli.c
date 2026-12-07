@@ -5,6 +5,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "data_resize.h"
+#include "layout.h"
+#include "operation.h"
 #include "mounted_geometry.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -18,13 +20,17 @@
 #include <unistd.h>
 
 static const char journal_name[] = ".resize-hfs-data-v1";
+static const char done_name[] = ".resize-hfs-data-done-v1";
 static const char usage[] =
-    "resize-hfs inspect | headers | plan --data-size 40GiB | apply PLAN_ID | status [PLAN_ID] | verify PLAN_ID\n";
+    "resize-hfs inspect | headers | plan --data-size 40GiB | apply PLAN_ID | status [PLAN_ID] | verify PLAN_ID | done PLAN_ID\n"
+    "resize-hfs session plan BYTES | session start|apply BYTES PLAN_ID | session status | session stop|verify|result|done PLAN_ID\n";
 
 struct receipt {
     char id[P105_ID_LENGTH + 1];
     const char *state;
     int kernel_errno;
+    int worker_pid, acknowledged;
+    long long started_at;
 };
 
 static int valid_id(const char *id) {
@@ -61,6 +67,10 @@ static int read_receipt(int directory, struct receipt *r) {
     ssize_t n = -1;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
         (st.st_mode & 0777) == 0600 && st.st_nlink == 1 && st.st_size < (off_t)sizeof(text)) {
+        struct flock owner = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        if (fcntl(fd, F_GETLK, &owner) == -1) { perror("check resize worker"); close(fd); return 0; }
+        r->worker_pid = owner.l_type == F_UNLCK ? 0 : owner.l_pid;
+        r->started_at = (long long)st.st_ctime;
         do { n = pread(fd, text, sizeof(text) - 1, 0); } while (n < 0 && errno == EINTR);
     }
     if (close(fd) || n < P105_ID_LENGTH + 1 || n >= (ssize_t)sizeof(text) - 1 ||
@@ -71,6 +81,15 @@ static int read_receipt(int directory, struct receipt *r) {
     text[P105_ID_LENGTH] = '\0';
     if (!valid_id(text)) { fputs("Invalid plan ID in the resize journal.\n", stderr); return 0; }
     memcpy(r->id, text, sizeof(r->id));
+    int done = openat(directory, done_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (done >= 0) {
+        char saved[P105_ID_LENGTH];
+        if (!fstat(done, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+            (st.st_mode & 0777) == 0600 && st.st_nlink == 1 && st.st_size == sizeof(saved) &&
+            pread(done, saved, sizeof(saved), 0) == sizeof(saved))
+            r->acknowledged = !memcmp(saved, r->id, sizeof(saved));
+        close(done);
+    }
     const char *tail = text + P105_ID_LENGTH + 1;
     r->state = "outcome_unknown";
     if (!strcmp(tail, "returned\n")) r->state = "kernel_returned";
@@ -93,8 +112,9 @@ static int matches(const struct receipt *r, const char *id) {
 }
 
 static void print_status(const struct receipt *r) {
-    printf("{\"schemaVersion\":1,\"state\":\"%s\",\"planID\":\"%s\",\"kernelErrno\":%d}\n",
-           r->state, r->id, r->kernel_errno);
+    printf("{\"schemaVersion\":1,\"state\":\"%s\",\"planID\":\"%s\",\"kernelErrno\":%d,"
+           "\"workerPID\":%d,\"recordTime\":%lld,\"acknowledged\":%s}\n",
+           r->state, r->id, r->kernel_errno, r->worker_pid, r->started_at, r->acknowledged ? "true" : "false");
 }
 
 static int observe(int fd, struct data_snapshot *s, char id[P105_ID_LENGTH + 1]) {
@@ -106,23 +126,44 @@ static int observe(int fd, struct data_snapshot *s, char id[P105_ID_LENGTH + 1])
 static const char *unavailable(const struct data_snapshot *s, const struct receipt *r) {
     if (r->id[0]) return "An operation is already recorded. Use status and verify.";
     if (s->filesystem_bytes == P105_TARGET_BYTES) return "The filesystem already has the requested size.";
-    if (s->filesystem_bytes - s->free_bytes >= P105_TARGET_BYTES)
-        return "Allocated blocks already reach or exceed the requested size.";
+    if (P105_TARGET_BYTES < hfs_space_floor(s->filesystem_bytes,s->available_bytes,P105_BLOCK))
+        return "The requested size would use blocks reserved by HFS or its last available block.";
     return NULL;
 }
 
-static int verify(int mount_fd, const char *wanted, const struct receipt *r) {
+static int verify(int mount_fd, const char *wanted, const struct receipt *r, int report, int allow_history) {
     struct data_snapshot s;
     char id[P105_ID_LENGTH + 1];
-    if (!matches(r, wanted) || !observe(mount_fd, &s, id)) return 0;
+    if (!matches(r, wanted)) return 0;
+    if (allow_history && !r->worker_pid && !strcmp(r->state,"mounted_resize_verified")) {
+        if (!read_data_snapshot(mount_fd,&s) || !check_session_layout(&s,0)) return 0;
+        data_plan_id(&s,id);
+        if (strcmp(wanted,id) || s.filesystem_bytes != P105_TARGET_BYTES) {
+            if (report) report_completed_history(wanted,P105_TARGET_BYTES,s.filesystem_bytes,s.provider_bytes);
+            return 1;
+        }
+    } else if (!observe(mount_fd, &s, id)) return 0;
     if (strcmp(wanted, id) || s.filesystem_bytes != P105_TARGET_BYTES) {
         fputs("The current table, volume identity or mounted size does not match the reviewed target.\n", stderr);
         return 0;
     }
-    printf("{\"schemaVersion\":1,\"scope\":\"mounted_geometry_and_headers\",\"planID\":\"%s\","
+    if (report) printf("{\"schemaVersion\":1,\"scope\":\"mounted_geometry_and_headers\",\"planID\":\"%s\","
            "\"journalState\":\"%s\",\"filesystemBytes\":%llu,\"providerBytes\":%llu,"
            "\"newlyReleasedBytes\":0,\"unmountedFsckPerformed\":false}\n",
            id, r->state, (unsigned long long)s.filesystem_bytes, (unsigned long long)P105_DATA_BYTES);
+    return 1;
+}
+
+static int acknowledge(int mount_fd, int directory, const char *id, struct receipt *r, int allow_history) {
+    if (r->worker_pid || !verify(mount_fd, id, r, 0, allow_history)) return 0;
+    if (!r->acknowledged) {
+        int fd = openat(directory, done_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0) { perror("record Done"); return 0; }
+        int ok = record(fd, id) && fsync(directory) == 0;
+        if (close(fd) || !ok) return 0;
+        r->acknowledged = 1;
+    }
+    print_status(r);
     return 1;
 }
 
@@ -137,7 +178,8 @@ static int resize_once(int mount_fd, int directory, const char *wanted) {
     memcpy(intent, id, P105_ID_LENGTH);
     intent[P105_ID_LENGTH] = '\n';
     intent[P105_ID_LENGTH + 1] = '\0';
-    int ok = record(fd, intent) && fsync(directory) == 0;
+    struct flock owner = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    int ok = fcntl(fd, F_SETLK, &owner) == 0 && record(fd, intent) && fsync(directory) == 0;
     if (ok) {
         // Only this path holds the freshly-created, durable intent. Never retry the request.
         if (request_data_resize(mount_fd)) {
@@ -159,7 +201,7 @@ static int resize_once(int mount_fd, int directory, const char *wanted) {
 }
 
 static int apply(int mount_fd, int directory, const char *wanted, struct receipt *r,
-                 char *executable, char **environment) {
+                 char *executable, char **environment, int background) {
     if (r->id[0]) {
         if (!matches(r, wanted)) return 0;
         print_status(r);
@@ -187,6 +229,12 @@ static int apply(int mount_fd, int directory, const char *wanted, struct receipt
     if (!error) error = posix_spawnp(&worker, executable, &actions, NULL, args, environment);
     posix_spawn_file_actions_destroy(&actions);
     if (error) { errno = error; perror("start resize worker"); return 0; }
+    if (background) {
+        struct receipt submitted = {.state = "submitted"};
+        memcpy(submitted.id, wanted, sizeof(submitted.id));
+        print_status(&submitted);
+        return 1;
+    }
     int status;
     pid_t waited;
     do { waited = waitpid(worker, &status, 0); } while (waited < 0 && errno == EINTR);
@@ -197,7 +245,7 @@ static int apply(int mount_fd, int directory, const char *wanted, struct receipt
 }
 
 static int command(const char *action, const char *wanted, int mount_fd, int directory,
-                   char *executable, char **environment) {
+                   char *executable, char **environment, int session) {
     struct receipt r;
     if (!read_receipt(directory, &r)) return 0;
     if (!strcmp(action, "status")) {
@@ -206,8 +254,11 @@ static int command(const char *action, const char *wanted, int mount_fd, int dir
         return 1;
     }
     if (!strcmp(action, "_worker")) return resize_once(mount_fd, directory, wanted);
-    if (!strcmp(action, "apply")) return apply(mount_fd, directory, wanted, &r, executable, environment);
-    if (!strcmp(action, "verify")) return verify(mount_fd, wanted, &r);
+    if (!strcmp(action, "apply") || !strcmp(action, "start"))
+        return apply(mount_fd, directory, wanted, &r, executable, environment, !strcmp(action, "start"));
+    if (!strcmp(action, "verify") || !strcmp(action, "result"))
+        return verify(mount_fd, wanted, &r, 1, !strcmp(action,"result"));
+    if (!strcmp(action, "done")) return acknowledge(mount_fd, directory, wanted, &r, session);
     struct data_snapshot s;
     char id[P105_ID_LENGTH + 1];
     if (!observe(mount_fd, &s, id)) return 0;
@@ -223,31 +274,44 @@ static int command(const char *action, const char *wanted, int mount_fd, int dir
 int main(int argc, char **argv, char **environment) {
     if (argc == 2 && !strcmp(argv[1], "--help")) { fputs(usage, stdout); return 0; }
     if (argc == 2 && !strcmp(argv[1], "inspect")) return inspect_mounted();
-    int headers = argc == 2 && !strcmp(argv[1], "headers");
+    int headers = argc == 2 && (!strcmp(argv[1], "headers") || !strcmp(argv[1], "layout-headers"));
+    int session = argc >= 3 && !strcmp(argv[1], "session");
     int plan = argc == 4 && !strcmp(argv[1], "plan") && !strcmp(argv[2], "--data-size") &&
         (!strcmp(argv[3], "40GiB") || !strcmp(argv[3], "42949672960"));
     int status = (argc == 2 || argc == 3) && !strcmp(argv[1], "status");
     int worker = argc == 3 && !strcmp(argv[1], "_worker");
-    int with_id = argc == 3 && (status || worker || !strcmp(argv[1], "apply") || !strcmp(argv[1], "verify"));
-    if (!(headers || plan || status || with_id) || (with_id && !valid_id(argv[2]))) {
+    int with_id = argc == 3 && (status || worker || !strcmp(argv[1], "apply") || !strcmp(argv[1], "start") ||
+                                 !strcmp(argv[1], "verify") || !strcmp(argv[1], "done"));
+    if (!(headers || plan || status || with_id || session) || (with_id && !valid_id(argv[2]))) {
         fputs(usage, stderr);
         return 2;
     }
     if (worker && setsid() < 0) return 1;
-    int mount_fd = open_data_mount();
+    int inspection = headers && !strcmp(argv[1], "layout-headers");
+    int mount_fd = open_data_mount(!inspection);
     if (mount_fd < 0) return 1;
     int ok = 0;
     if (headers) {
         struct data_snapshot s;
-        if (read_data_snapshot(mount_fd, &s) && check_data_layout(&s))
+        if (read_data_snapshot(mount_fd, &s) &&
+            (inspection ? check_layout_inspection(&s) : check_data_layout(&s)))
             ok = write_all(STDOUT_FILENO, &s.headers, sizeof(s.headers));
     } else {
         int directory = open_state_directory();
         struct stat home, mount;
         if (directory >= 0 && !fstat(directory, &home) && !fstat(mount_fd, &mount) &&
             S_ISDIR(home.st_mode) && home.st_uid == geteuid() && !(home.st_mode & 0022) &&
-            home.st_dev == mount.st_dev)
-            ok = command(argv[1], with_id ? argv[2] : NULL, mount_fd, directory, argv[0], environment);
+            home.st_dev == mount.st_dev) {
+            if (session) {
+                struct receipt old;
+                if (read_receipt(directory, &old)) {
+                    ok = operation_command(argc, argv, environment, mount_fd, directory, old.id, old.state,
+                                           old.worker_pid, old.acknowledged);
+                    if (ok == -1)
+                        ok = command(argv[2], argc == 4 ? argv[3] : NULL, mount_fd, directory, argv[0], environment, 1);
+                }
+            } else ok = command(argv[1], with_id ? argv[2] : NULL, mount_fd, directory, argv[0], environment, 0);
+        }
         else fputs("A root-owned state directory on Data is required.\n", stderr);
         if (directory >= 0 && close(directory)) ok = 0;
     }

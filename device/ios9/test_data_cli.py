@@ -30,7 +30,8 @@ class DataCLI(unittest.TestCase):
         cls.addClassCleanup(cls.work.cleanup)
         cls.binary = Path(cls.work.name) / "resize-hfs"
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", HERE / "data_cli.c",
-                        HERE / "data_layout.c", HERE / "test_data_platform.c", "-o", cls.binary], check=True)
+                        HERE / "data_layout.c", HERE / "operation.c", HERE / "layout.c",
+                        HERE / "shrink_steps.c", HERE / "test_data_platform.c", "-o", cls.binary], check=True)
 
     def setUp(self):
         work = tempfile.TemporaryDirectory()
@@ -55,6 +56,9 @@ class DataCLI(unittest.TestCase):
         self.assertTrue(plan["applyAvailable"])
         self.assertEqual((plan["filesystemBytes"], plan["targetBytes"]), (SOURCE, TARGET))
         self.assertEqual(self.invoke("headers").stdout, bundle(SOURCE))
+        self.assertEqual(self.invoke("layout-headers", mode="outside-profile").stdout, bundle(SOURCE))
+        self.invoke("headers", mode="outside-profile", success=False)
+        self.invoke("session", "plan", str(TARGET), mode="outside-profile", success=False)
         self.assertEqual(json.loads(self.invoke("status").stdout)["state"], "no_request")
         self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["source", "target"])
         self.assertFalse(self.plan(mode="full")["applyAvailable"])
@@ -103,6 +107,199 @@ class DataCLI(unittest.TestCase):
             time.sleep(.02)
         self.invoke("verify", token)
         self.assertEqual((self.work / "calls").read_text(), "call\n")
+
+    def session(self, action, *args, mode="", success=True):
+        result = self.invoke("session", action, *map(str, args), mode=mode, success=success)
+        return json.loads(result.stdout) if result.stdout else {}
+
+    def test_shrink_checks_the_current_reserve_and_leaves_one_available_block(self):
+        reviewed = self.session("plan", TARGET)["planID"]
+        legacy = self.plan()["planID"]
+        limited = self.session("plan", TARGET, mode="reserved")
+        self.assertEqual(limited["filesystemAvailableBytes"], SOURCE - TARGET)
+        self.assertEqual(limited["minimumTargetBytes"], TARGET + 4096)
+        self.assertFalse(limited["applyAvailable"])
+        self.session("apply", TARGET, reviewed, mode="reserved", success=False)
+        self.assertFalse(self.plan(mode="reserved")["applyAvailable"])
+        self.invoke("apply", legacy, mode="reserved", success=False)
+        self.session("plan", TARGET, mode="invalid-available", success=False)
+        self.assertEqual(self.session("plan", TARGET, mode="reserve-all")["minimumTargetBytes"], SOURCE)
+        self.assertFalse((self.work / "calls").exists())
+        self.assertFalse((self.work / ".resize-hfs-data-v1").exists())
+        self.assertFalse((self.work / ".resize-hfs-session-v2").exists())
+        boundary = self.session("plan", TARGET + 4096, mode="reserved")
+        self.assertTrue(boundary["applyAvailable"])
+        result = self.session("apply", TARGET + 4096, boundary["planID"], mode="reserved")
+        self.assertEqual(result["observedBytes"], TARGET + 4096)
+        self.session("done", boundary["planID"])
+        self.assertTrue(self.session("plan", SOURCE, mode="reserve-all")["applyAvailable"])
+
+    def test_new_reservations_stop_the_worker_at_its_last_verified_size(self):
+        token = self.session("plan", TARGET)["planID"]
+        result = self.session("apply", TARGET, token, mode="reserve-after-step")
+        self.assertEqual(result["state"], "stopped")
+        self.assertEqual(result["stopReason"], "available_space_changed")
+        self.assertEqual(result["kernelErrno"], 0)
+        self.assertLess(TARGET, result["observedBytes"])
+        self.assertLess(result["observedBytes"], SOURCE)
+        self.assertEqual((self.work / "calls").read_text(), "call\n")
+        self.assertEqual(self.session("verify", token)["filesystemBytes"], result["observedBytes"])
+        self.assertTrue(self.session("done", token)["acknowledged"])
+
+    def test_review_shrink_verify_done_grow_and_reject_replay(self):
+        plan = self.session("plan", TARGET)
+        token = plan["planID"]
+        self.assertTrue(plan["applyAvailable"])
+        self.assertFalse(self.session("plan", TARGET-4096)["applyAvailable"])
+        self.assertFalse(self.session("plan", SOURCE+4096)["applyAvailable"])
+        self.session("apply", TARGET+4096, token, success=False)
+        self.assertEqual(self.session("apply", TARGET, token)["state"], "mounted_resize_verified")
+        self.assertEqual(self.session("verify", token)["filesystemBytes"], TARGET)
+        self.assertFalse(self.session("plan", SOURCE)["applyAvailable"])
+        self.assertTrue(self.session("done", token)["acknowledged"])
+        grow = self.session("plan", SOURCE)
+        self.assertTrue(grow["applyAvailable"])
+        self.assertEqual(self.session("apply", SOURCE, grow["planID"])["observedBytes"], SOURCE)
+        self.session("done", grow["planID"])
+        self.assertNotEqual(self.session("plan", TARGET)["planID"], token)
+        self.session("apply", TARGET, token, success=False)
+        self.assertEqual((self.work / "calls").read_text().count("call"), 6)
+        self.assertFalse(self.plan()["applyAvailable"])
+
+    def test_expanded_provider_requires_the_current_reviewed_grow_identity(self):
+        (self.work / "did-resize").touch()
+        plan = self.session("plan", SOURCE)["planID"]
+        self.session("plan", SOURCE, mode="expanded-tail", success=False)
+        marker = self.work / ".resize-hfs-expanded-v1"
+        marker.write_text("0"*64)
+        marker.chmod(0o600)
+        self.session("plan", SOURCE, mode="expanded-tail", success=False)
+        marker.write_text(plan)
+        self.session("plan", SOURCE-4096, mode="expanded-tail", success=False)
+        self.assertTrue(self.session("plan", SOURCE, mode="expanded-tail")["applyAvailable"])
+        self.assertEqual(self.session("apply", SOURCE, plan, mode="expanded-tail")["observedBytes"], SOURCE)
+        self.assertEqual(self.session("verify", plan)["filesystemBytes"], SOURCE)
+
+    def test_session_stop_between_steps_after_client_exits(self):
+        token = self.session("plan", TARGET)["planID"]
+        self.assertEqual(self.session("start", TARGET, token, mode="slow")["state"], "submitted")
+        deadline = time.monotonic() + 4
+        while not (self.work / "calls").exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(self.session("status")["canStop"])
+        self.assertNotIn("stepRelocatedPercent", self.session("status"))
+        self.assertEqual(self.session("status", mode="progress")["stepRelocatedPercent"], 37)
+        self.assertTrue(self.session("stop", token)["stopRequested"])
+        self.session("start", TARGET, token)
+        while time.monotonic() < deadline:
+            if self.session("status")["state"] == "stopped":
+                break
+            time.sleep(.015)
+        self.assertEqual(self.session("verify", token)["filesystemBytes"], SOURCE-(2 << 30))
+        self.assertNotIn("stepRelocatedPercent", self.session("status", mode="progress"))
+        self.assertEqual(self.session("done", token)["state"], "stopped")
+        self.assertEqual((self.work / "calls").read_text(), "call\n")
+
+    def test_session_crash_after_kernel_call_recovers_observed_boundary(self):
+        token = self.session("plan", TARGET)["planID"]
+        self.session("apply", TARGET, token, mode="crash-after", success=False)
+        self.assertEqual(self.session("status")["state"], "outcome_unknown")
+        readback = self.session("verify", token)
+        self.assertTrue(readback["stopped"])
+        self.assertEqual(readback["filesystemBytes"], SOURCE-(2 << 30))
+        self.session("start", TARGET, token)
+        self.assertEqual((self.work / "calls").read_text(), "call\n")
+
+    def test_dense_allocation_bitmap_controls_the_first_durable_checkpoint(self):
+        blocks = SOURCE // 4096
+        bitmap_bytes = (blocks+7)//8
+        pages = (bitmap_bytes+4095)//4096
+        source = bytearray(bundle(SOURCE))
+        for vh in (8192, 8704, 9216):
+            struct.pack_into(">QIIII", source, vh+112, bitmap_bytes, 4096, pages, 4, pages)
+        (self.work/"source").write_bytes(source)
+        with (self.work/"bitmap-volume").open("wb") as volume:
+            volume.seek(4*4096)
+            volume.write(b"\xff" * (pages*4096))
+        token = self.session("plan",TARGET)["planID"]
+        self.session("apply",TARGET,token,mode="crash-after",success=False)
+        record = self.session("status")
+        self.assertEqual((record["stepNumber"],record["stepDataBudgetBytes"]), (1,256 << 20))
+        self.assertEqual(record["stepBytes"],SOURCE-(256 << 20))
+        self.assertEqual(self.session("verify",token)["filesystemBytes"],record["stepBytes"])
+
+    def test_session_error_at_original_size_stays_unknown(self):
+        token = self.session("plan", TARGET)["planID"]
+        self.session("apply", TARGET, token, mode="error", success=False)
+        self.assertEqual(self.session("status")["state"], "kernel_error_outcome_unknown")
+        self.session("verify", token, success=False)
+        self.session("result", token, success=False)
+        self.session("done", token, success=False)
+        self.assertFalse(self.session("plan", TARGET)["applyAvailable"])
+        self.assertEqual((self.work / "calls").read_text(), "call\n")
+
+    def test_existing_one_step_receipt_reopens_before_first_growth(self):
+        old = self.plan()["planID"]
+        self.invoke("apply", old)
+        self.assertEqual(self.session("status")["planID"], old)
+        self.assertEqual(self.session("verify", old)["filesystemBytes"], TARGET)
+        self.assertFalse(self.session("plan", SOURCE)["applyAvailable"])
+        self.assertTrue(self.session("done", old)["acknowledged"])
+        grow = self.session("plan", SOURCE)
+        self.assertTrue(grow["applyAvailable"])
+        self.assertEqual(self.session("apply", SOURCE, grow["planID"])["observedBytes"], SOURCE)
+
+    def test_40_to_41_gib_round_trip_inside_original_partition(self):
+        legacy_id = self.plan()["planID"]
+        self.invoke("apply", legacy_id)
+        self.session("done", legacy_id)
+        baseline = self.invoke("layout-headers").stdout
+        previous = legacy_id
+        for before, target in ((TARGET, 41 << 30), (41 << 30, TARGET)):
+            with self.subTest(before=before, target=target):
+                plan = self.session("plan", target)
+                self.assertTrue(plan["applyAvailable"])
+                self.assertEqual(plan["filesystemBytes"], before)
+                self.assertEqual(plan["providerBytes"], SOURCE)
+                token = plan["planID"]
+                self.assertNotEqual(token, previous)
+                self.session("apply", target, token)
+                verified = self.session("verify", token)
+                self.assertEqual(verified["filesystemBytes"], target)
+                self.assertEqual(verified["providerBytes"], SOURCE)
+                self.assertEqual(verified["newlyReleasedBytes"], 0)
+                headers = self.invoke("layout-headers").stdout
+                self.assertEqual(len(headers), 2 * 4096 + 3 * 512)
+                self.assertEqual(headers[:8192], baseline[:8192])
+                for offset in (8192, 8704, 9216):
+                    block_size, blocks = struct.unpack_from(">II", headers, offset + 40)
+                    self.assertEqual(block_size * blocks, target)
+                self.assertTrue(self.session("done", token)["acknowledged"])
+                previous = token
+        self.assertEqual(self.invoke("layout-headers").stdout, baseline)
+        self.assertEqual((self.work / "calls").read_text().splitlines(), ["call"] * 3)
+
+    def check_history_after_external_change(self, token):
+        # A different client subsequently grew this mounted volume.
+        size = TARGET+(1 << 30)
+        (self.work/"session-size").write_bytes(struct.pack("=Q",size))
+        self.session("verify",token,success=False)
+        history = self.session("result",token)
+        self.assertEqual((history["scope"],history["recordedFilesystemBytes"],history["filesystemBytes"]),
+                         ("completed_history",TARGET,size))
+        self.assertFalse(self.session("plan",SOURCE)["applyAvailable"])
+        self.assertTrue(self.session("done",token)["acknowledged"])
+        self.assertTrue(self.session("plan",SOURCE)["applyAvailable"])
+
+    def test_completed_session_survives_an_external_change(self):
+        token = self.session("plan",TARGET)["planID"]
+        self.session("apply",TARGET,token)
+        self.check_history_after_external_change(token)
+
+    def test_verified_single_step_receipt_remains_history_after_a_later_grow(self):
+        token = self.plan()["planID"]
+        self.invoke("apply",token)
+        self.check_history_after_external_change(token)
 
     def test_changed_layout_crc_coverage_or_hfs_alternate_refused(self):
         token = self.plan()["planID"]

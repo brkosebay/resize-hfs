@@ -7,8 +7,8 @@ exports:
     symbols:         [ dyld_stub_binder, ___stack_chk_fail, ___stack_chk_guard, ___error, _lstat, _sysctlbyname, _memset, _strcmp, _printf, _puts, ___stderrp, _fprintf, _fputs, _memchr, _memcpy, _strncmp, _statfs ]
   - targets:         [ armv7-ios ]
     symbols:         [ _CC_SHA256, ___stdoutp, _close, _ffsctl, _fstat, _fstatfs, _fsync, _geteuid,
-                       _ioctl, _memcmp, _open, _openat, _perror, _posix_spawn_file_actions_addclose,
+                       _fcntl, _ioctl, _memcmp, _open, _openat, _perror, _posix_spawn_file_actions_addclose,
                        _posix_spawn_file_actions_addopen, _posix_spawn_file_actions_destroy,
                        _posix_spawn_file_actions_init, _posix_spawnp, _pread, _setsid, _signal,
-                       _strlen, _strspn, _strtol, _waitpid, _write ]
+                       _strlen, _strspn, _strtol, _waitpid, _write, _ftruncate, _renameat, _snprintf, ___snprintf_chk, _strtoull, _time, ___udivdi3, ___umoddi3 ]
 ...
