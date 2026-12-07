@@ -98,6 +98,25 @@ receipt. A newly validated terminal replaces the prior refreshable receipt. A
 per-run process lock covers each live observation through receipt publication,
 so a slower older observation cannot replace a newer one.
 
+Every status result for a named mutation carries `mutationStatus`, a
+`resize-hfs.driver.mutation-status.v1` receipt. Its state is `not-started`,
+`completed` or `inspection-required`. A clean iOS journal or an exact original
+Linux header pair proves `not-started` only when no stable or plan-local write
+intent exists. The exact completed iOS protocol-2 journal or two approved Linux
+postimage headers proves `completed`. Active, stopped, uncertain, mixed,
+unavailable or conflicting evidence becomes `inspection-required`; the outer
+driver terminal is then `blocked-inspection` with `inspect-media` as its next
+action. A saved terminal by itself never proves completion.
+
+The normalized receipt binds the operation, plan ID, canonical observation
+digest, fixed-ledger key, stable intent and terminal receipt digests, and the
+plan-local write-intent digest. Its own `receipt_sha256` covers the remaining
+sorted compact JSON object. It contains no timestamp, so an unchanged
+observation produces the same normalized receipt across repeated status calls.
+A local or native status without live mutation evidence reports
+`inspection-required`; a status request which identifies no mutation omits the
+mutation receipt.
+
 ## Unit identity
 
 iOS and native recovery read exactly one eight-byte little-endian

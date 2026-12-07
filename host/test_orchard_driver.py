@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Contract tests for the Orchard external-driver protocol."""
 from contextlib import ExitStack
+import base64
 import hashlib
 import io
 import json
@@ -28,6 +29,18 @@ IOS_EVIDENCE = {"package": "ca.resize-hfs.app", "version": "0.1",
                 "architecture": "iphoneos-arm", "package_sha256": hashlib.sha256(IOS_PACKAGE).hexdigest(),
                 "worker_sha256": hashlib.sha256(IOS_WORKER).hexdigest(), "worker_bytes": len(IOS_WORKER)}
 IOS_SNAPSHOT = (IOS_PACKAGE, IOS_EVIDENCE, IOS_WORKER)
+
+
+def ios_operation(state, plan_id=PLAN_ID):
+    if state == "no_request":
+        return {"schemaVersion": 1, "state": state, "planID": "", "kernelErrno": 0,
+                "workerPID": 0, "recordTime": 0, "acknowledged": False}
+    return {"schemaVersion": 1, "protocol": 2, "state": state, "planID": plan_id,
+            "workerPID": 0 if state == "mounted_resize_verified" else 123,
+            "beforeBytes": 60_701_716_480, "targetBytes": 40 << 30,
+            "observedBytes": 40 << 30, "stepBytes": 40 << 30,
+            "recordTime": 123, "kernelErrno": 0, "canStop": False,
+            "stopRequested": False, "acknowledged": False}
 
 
 def linux_wire(*, profile="p105ap", ecid=ECID, boot_id=BOOT_ID, uid=0, mode=0o600,
@@ -144,6 +157,190 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
         for parent in (saved.parent, saved.parent.parent, saved.parent.parent.parent):
             self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+
+    def ios_status_session(self, operation):
+        class Session:
+            def bounded(self, command, _limit, _label, timeout=20):
+                if command == driver.DARWIN_IDENTITY_COMMAND:
+                    return DARWIN_IDENTITY
+                if command == driver.ipad.UI_CLI + " inspect":
+                    return json.dumps({"schemaVersion": 1, "scope": "mounted_geometry",
+                                       "productType": "iPad2,5", "buildVersion": "13G36"}).encode()
+                if command == driver.ipad.UI_CLI + " session status":
+                    return json.dumps(operation).encode()
+                raise AssertionError(command)
+
+        manager = MagicMock()
+        manager.__enter__.return_value = Session()
+        manager.__exit__.return_value = False
+        return manager
+
+    def test_ios_status_normalizes_not_started_completed_and_inspection(self):
+        cases = (("no_request", "not-started", True),
+                 ("mounted_resize_verified", "completed", True),
+                 ("running", "inspection-required", False))
+        for index, (device_state, expected, succeeds) in enumerate(cases):
+            with self.subTest(device_state=device_state):
+                request = self.request(
+                    run_id=f"status-state-{index}", environment="ios", plan_id=PLAN_ID,
+                    ssh={"alias": "root@test", "config": str(self.config)})
+                with patch.object(driver, "ios_session",
+                                  return_value=self.ios_status_session(ios_operation(device_state))):
+                    ok, events, errors = self.run_one(request)
+                self.assertEqual(ok, succeeds)
+                self.assertEqual(errors, "")
+                terminal = events[-1]
+                normalized = terminal["result"]["mutationStatus"]
+                self.assertEqual(normalized["state"], expected)
+                body = {key: value for key, value in normalized.items() if key != "receipt_sha256"}
+                self.assertEqual(normalized["receipt_sha256"], driver.digest(body))
+                self.assertRegex(normalized["observation_sha256"], r"^[0-9a-f]{64}$")
+                self.assertEqual(
+                    terminal["status"], "blocked-inspection" if not succeeds else "ok")
+
+    def test_status_receipt_is_stable_for_the_same_completed_observation(self):
+        request = self.request(
+            run_id="stable-status", environment="ios", plan_id=PLAN_ID,
+            ssh={"alias": "root@test", "config": str(self.config)})
+        receipts = []
+        for _ in range(2):
+            with patch.object(driver, "ios_session", return_value=self.ios_status_session(
+                    ios_operation("mounted_resize_verified"))):
+                ok, events, errors = self.run_one(request)
+            self.assertTrue(ok)
+            self.assertEqual(errors, "")
+            receipts.append(events[-1]["result"]["mutationStatus"]["receipt_sha256"])
+        self.assertEqual(receipts[0], receipts[1])
+
+    def test_status_requires_inspection_when_stable_intent_conflicts_with_no_request(self):
+        shrink = self.request("ios-shrink")
+        ok, _events, errors = self.run_one(shrink, self.mutation_handler())
+        self.assertTrue(ok)
+        self.assertEqual(errors, "")
+        request = self.request(
+            run_id="status-after-intent", environment="ios", plan_id=PLAN_ID,
+            ssh={"alias": "root@test", "config": str(self.config)})
+        with patch.object(driver, "ios_session",
+                          return_value=self.ios_status_session(ios_operation("no_request"))):
+            ok, events, errors = self.run_one(request)
+        self.assertFalse(ok)
+        self.assertEqual(errors, "")
+        normalized = events[-1]["result"]["mutationStatus"]
+        self.assertEqual(normalized["state"], "inspection-required")
+        self.assertRegex(normalized["intent_receipt_sha256"], r"^[0-9a-f]{64}$")
+        self.assertRegex(normalized["terminal_receipt_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(normalized["issues"], [])
+
+    def test_status_normalizes_malformed_stable_evidence_to_inspection(self):
+        ledger = (driver.STATE_ROOT / ECID_TEXT.removeprefix("0x") /
+                  "ios-shrink" / PLAN_ID)
+        ledger.mkdir(mode=0o700, parents=True)
+        intent = ledger / "intent.json"
+        intent.write_bytes(b'{"truncated":')
+        intent.chmod(0o600)
+        request = self.request(
+            run_id="status-malformed-intent", environment="ios", plan_id=PLAN_ID,
+            ssh={"alias": "root@test", "config": str(self.config)})
+        with patch.object(driver, "ios_session",
+                          return_value=self.ios_status_session(ios_operation("no_request"))):
+            ok, events, errors = self.run_one(request)
+        self.assertFalse(ok)
+        self.assertEqual(errors, "")
+        normalized = events[-1]["result"]["mutationStatus"]
+        self.assertEqual(normalized["state"], "inspection-required")
+        self.assertEqual(normalized["issues"], ["invalid-stable-intent"])
+        self.assertRegex(normalized["observation_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_linux_media_normalization_requires_exact_pair_hashes(self):
+        before, after = b"a" * driver.recovery.BLOCK, b"b" * driver.recovery.BLOCK
+        plan = {"before": base64.b64encode(before).decode(),
+                "after": base64.b64encode(after).decode()}
+        original = {"pair": "original", "headerSHA256": [hashlib.sha256(before).hexdigest()] * 2}
+        proposed = {"pair": "proposed", "headerSHA256": [hashlib.sha256(after).hexdigest()] * 2}
+        mixed = {"pair": "mixed", "headerSHA256": [original["headerSHA256"][0],
+                                                     proposed["headerSHA256"][0]]}
+        self.assertEqual(driver.linux_mutation_observation(plan, original), ("not-started", []))
+        self.assertEqual(driver.linux_mutation_observation(plan, proposed), ("completed", []))
+        self.assertEqual(driver.linux_mutation_observation(plan, mixed),
+                         ("inspection-required", ["linux-media-needs-inspection"]))
+
+    def test_linux_status_publishes_normalized_completed_receipt(self):
+        before, after = b"a" * driver.recovery.BLOCK, b"b" * driver.recovery.BLOCK
+        plan = {"before": base64.b64encode(before).decode(),
+                "after": base64.b64encode(after).decode()}
+        layout = {"planID": PLAN_ID}
+        request = self.request(
+            ticket=str(self.ticket), environment="linux",
+            ssh={"alias": "root@test", "config": str(self.config)})
+        validated = driver.validate_request(request, 1)
+        media = {"pair": "proposed", "headerSHA256": [hashlib.sha256(after).hexdigest()] * 2}
+
+        def identity(selected, _remote):
+            value = {"environment": "linux", "source": "/run/orchard/identity.json",
+                     "profile": "p105ap", "ecid": ECID_TEXT, "boot_id": BOOT_ID}
+            selected["_observed_identity"] = value
+            return value
+
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(driver.recovery, "ticket_bytes", return_value=(plan, layout)), \
+                patch.object(driver, "linux_identity", side_effect=identity), \
+                patch.object(driver.recovery, "run_linux", return_value=media):
+            ok = driver.execute(validated, output, errors)
+        self.assertTrue(ok)
+        self.assertEqual(errors.getvalue(), "")
+        terminal = json.loads(output.getvalue().splitlines()[-1])
+        normalized = terminal["result"]["mutationStatus"]
+        self.assertEqual(normalized["state"], "completed")
+        self.assertEqual(normalized["operation"], "linux-apply")
+        self.assertEqual(normalized["plan_id"], PLAN_ID)
+        self.assertRegex(normalized["receipt_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_local_status_with_a_ticket_requires_live_mutation_evidence(self):
+        request = self.request(ticket=str(self.ticket), environment="local")
+        ok, events, errors = self.run_one(request)
+        self.assertFalse(ok)
+        self.assertEqual(errors, "")
+        terminal = events[-1]
+        self.assertEqual(terminal["status"], "blocked-inspection")
+        normalized = terminal["result"]["mutationStatus"]
+        self.assertEqual(normalized["operation"], "linux-apply")
+        self.assertEqual(normalized["state"], "inspection-required")
+
+    def test_status_without_a_named_mutation_omits_mutation_receipt(self):
+        ok, events, errors = self.run_one(self.request(environment="local"))
+        self.assertTrue(ok)
+        self.assertEqual(errors, "")
+        self.assertNotIn("mutationStatus", events[-1]["result"])
+
+    def test_ios_status_transport_failure_is_normalized_for_inspection(self):
+        request = self.request(
+            environment="ios", plan_id=PLAN_ID,
+            ssh={"alias": "root@test", "config": str(self.config)})
+        with patch.object(driver, "ios_session", side_effect=OSError("transport unavailable")):
+            ok, events, errors = self.run_one(request)
+        self.assertFalse(ok)
+        self.assertEqual(errors, "")
+        terminal = events[-1]
+        self.assertEqual(terminal["status"], "blocked-inspection")
+        normalized = terminal["result"]["mutationStatus"]
+        self.assertEqual(normalized["state"], "inspection-required")
+        self.assertEqual(normalized["issues"], ["ios-media-unavailable"])
+        self.assertRegex(normalized["observation_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_linux_status_identity_failure_is_normalized_for_inspection(self):
+        request = self.request(
+            ticket=str(self.ticket), environment="linux",
+            ssh={"alias": "root@test", "config": str(self.config)})
+        with patch.object(driver, "linux_identity", side_effect=ValueError("identity unavailable")):
+            ok, events, errors = self.run_one(request)
+        self.assertFalse(ok)
+        self.assertEqual(errors, "")
+        terminal = events[-1]
+        self.assertEqual(terminal["status"], "blocked-inspection")
+        normalized = terminal["result"]["mutationStatus"]
+        self.assertEqual(normalized["state"], "inspection-required")
+        self.assertEqual(normalized["issues"], ["linux-media-unavailable"])
+        self.assertRegex(normalized["observation_sha256"], r"^[0-9a-f]{64}$")
 
     def test_non_status_operation_keeps_valid_idempotent_receipt(self):
         request = self.request("ios-plan")
@@ -902,7 +1099,7 @@ class DriverTests(unittest.TestCase):
                                             driver.DARWIN_IDENTITY_COMMAND,
                                             driver.ipad.UI_CLI + " session plan 42949672960"])
 
-    def test_ios_status_stops_on_product_mismatch_after_ecid_proof(self):
+    def test_ios_status_normalizes_product_mismatch_after_ecid_proof(self):
         request = driver.validate_request(self.request(
             ssh={"alias": "root@test", "config": str(self.config)}, environment="ios"), 1)
         session = MagicMock()
@@ -917,9 +1114,11 @@ class DriverTests(unittest.TestCase):
         manager = MagicMock()
         manager.__enter__.return_value = session
         manager.__exit__.return_value = False
-        with patch.object(driver, "ios_session", return_value=manager), \
-                self.assertRaisesRegex(driver.ProtocolError, "identity differs"):
-            driver.status(request)
+        with patch.object(driver, "ios_session", return_value=manager):
+            outcome = driver.status(request)
+        self.assertEqual(outcome.status, "blocked-inspection")
+        self.assertEqual(outcome.value["mutationStatus"]["state"], "inspection-required")
+        self.assertEqual(outcome.value["mutationStatus"]["issues"], ["ios-media-unavailable"])
         self.assertEqual(session.command.call_count, 2)
 
 

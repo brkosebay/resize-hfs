@@ -80,6 +80,23 @@ def parse_line(raw, label):
     return value
 
 
+def completed_resize_status(operation, plan_id, target_bytes):
+    return (isinstance(operation, dict) and STATUS_FIELDS.issubset(operation) and
+            type(operation.get("schemaVersion")) is int and operation["schemaVersion"] == 1 and
+            type(operation.get("protocol")) is int and operation["protocol"] == 2 and
+            operation.get("state") == "mounted_resize_verified" and
+            operation.get("planID") == plan_id and
+            type(operation.get("workerPID")) is int and operation["workerPID"] == 0 and
+            type(operation.get("beforeBytes")) is int and operation["beforeBytes"] > target_bytes and
+            type(operation.get("targetBytes")) is int and operation["targetBytes"] == target_bytes and
+            type(operation.get("observedBytes")) is int and operation["observedBytes"] == target_bytes and
+            type(operation.get("stepBytes")) is int and operation["stepBytes"] == target_bytes and
+            type(operation.get("recordTime")) is int and operation["recordTime"] > 0 and
+            type(operation.get("kernelErrno")) is int and operation["kernelErrno"] == 0 and
+            operation.get("canStop") is False and operation.get("stopRequested") is False and
+            type(operation.get("acknowledged")) is bool)
+
+
 def receive_export(session, target, plan_id, target_bytes):
     raw = ipad.bounded_session_output(
         session, bound_read_command(target["ecid"], plan_id), MAX_BOUND_RESPONSE_BYTES,
@@ -95,20 +112,7 @@ def receive_export(session, target, plan_id, target_bytes):
     if identity != expected_identity or type(identity.get("schemaVersion")) is not int:
         raise ValueError("The bound recovery-export identity differs from the selected target.")
     operation = parse_line(status_raw, "bound resize status")
-    if (not STATUS_FIELDS.issubset(operation) or
-            type(operation.get("schemaVersion")) is not int or operation["schemaVersion"] != 1 or
-            type(operation.get("protocol")) is not int or operation["protocol"] != 2 or
-            operation.get("state") != "mounted_resize_verified" or
-            operation.get("planID") != plan_id or
-            type(operation.get("workerPID")) is not int or operation["workerPID"] != 0 or
-            type(operation.get("beforeBytes")) is not int or operation["beforeBytes"] <= target_bytes or
-            type(operation.get("targetBytes")) is not int or operation["targetBytes"] != target_bytes or
-            type(operation.get("observedBytes")) is not int or operation["observedBytes"] != target_bytes or
-            type(operation.get("stepBytes")) is not int or operation["stepBytes"] != target_bytes or
-            type(operation.get("recordTime")) is not int or operation["recordTime"] <= 0 or
-            type(operation.get("kernelErrno")) is not int or operation["kernelErrno"] != 0 or
-            operation.get("canStop") is not False or operation.get("stopRequested") is not False or
-            type(operation.get("acknowledged")) is not bool):
+    if not completed_resize_status(operation, plan_id, target_bytes):
         raise ValueError("The bound recovery-export status is not the completed reviewed resize plan.")
     if len(export) > MAX_REQUEST_BYTES:
         raise ValueError("The USB export exceeds the maximum size.")

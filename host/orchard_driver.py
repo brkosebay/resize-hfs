@@ -711,43 +711,222 @@ def ios_verify(request):
         return Outcome(recovery.verify_mounted(session, plan, layout, directory))
 
 
-def local_records(directory):
+def local_record_evidence(directory):
     names = ("offline-proof.json", "linux-preflight.json", "write-intent.json",
              "recovery-readback.json", "mounted-readback.json")
-    result = {}
+    result, parsed, issues = {}, {}, []
     for name in names:
         path = directory / name
-        if path.is_file() and not path.is_symlink():
-            raw = path.read_bytes()
+        if path.exists() or path.is_symlink():
+            raw = None
             try:
-                record = json.loads(raw)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                record = None
+                raw = read_private_file(path, 1 << 20, name, safe_mode=True)
+                record = json.loads(raw, object_pairs_hook=unique_object)
+                if not isinstance(record, dict):
+                    raise ProtocolError(f"{name} is not a JSON object.")
+            except (ProtocolError, UnicodeDecodeError, json.JSONDecodeError):
+                result[name] = {"sha256": hashlib.sha256(raw).hexdigest() if raw is not None else None,
+                                "kind": None, "valid": False}
+                issues.append("invalid-local-" + name.removesuffix(".json"))
+                continue
             result[name] = {"sha256": hashlib.sha256(raw).hexdigest(),
-                            "kind": record.get("kind") if isinstance(record, dict) else None}
-    return result
+                            "kind": record.get("kind"), "valid": True}
+            parsed[name] = record
+    return result, parsed, issues
+
+
+def local_records(directory):
+    return local_record_evidence(directory)[0]
+
+
+def stable_mutation_evidence(request, operation, plan_id):
+    evidence = {"intent_sha256": None, "terminal_sha256": None,
+                "intent_receipt_sha256": None, "terminal_receipt_sha256": None,
+                "ledger_key": None, "intent_present": False, "terminal_present": False,
+                "issues": []}
+    if operation not in MUTATIONS or not isinstance(plan_id, str) or not HEX64.fullmatch(plan_id):
+        return evidence
+    synthetic = dict(request)
+    synthetic["operation"] = operation
+    synthetic["plan_id"] = plan_id
+    synthetic["target_bytes"] = QUALIFIED_DATA_BYTES if operation == "ios-shrink" else None
+    key = mutation_key(synthetic)
+    evidence["ledger_key"] = key
+    directory = (STATE_ROOT / request["target"]["ecid"].removeprefix("0x") /
+                 operation / plan_id)
+    if not directory.exists() and not directory.is_symlink():
+        return evidence
+    try:
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or
+                stat.S_IMODE(info.st_mode) != 0o700):
+            raise ProtocolError("The mutation ledger directory is unsafe.")
+    except (OSError, ProtocolError):
+        evidence["issues"].append("invalid-stable-ledger-directory")
+        return evidence
+    intent_path, terminal_path = directory / "intent.json", directory / "terminal.json"
+    intent = None
+    if intent_path.exists() or intent_path.is_symlink():
+        evidence["intent_present"] = True
+        try:
+            raw = read_private_file(
+                intent_path, 1 << 20, "stable mutation intent", required_mode=0o600)
+            evidence["intent_sha256"] = hashlib.sha256(raw).hexdigest()
+            intent = validate_intent(
+                json.loads(raw, object_pairs_hook=unique_object), synthetic, key)
+            evidence["intent_receipt_sha256"] = intent["receipt_sha256"]
+        except (ProtocolError, UnicodeDecodeError, json.JSONDecodeError, OSError):
+            evidence["issues"].append("invalid-stable-intent")
+    if terminal_path.exists() or terminal_path.is_symlink():
+        evidence["terminal_present"] = True
+        try:
+            raw = read_private_file(
+                terminal_path, 1 << 20, "stable mutation terminal", required_mode=0o600)
+            evidence["terminal_sha256"] = hashlib.sha256(raw).hexdigest()
+            if intent is None:
+                raise ProtocolError("A stable terminal has no valid intent.")
+            terminal = validate_ledger_terminal(
+                json.loads(raw, object_pairs_hook=unique_object), synthetic, key, intent)
+            evidence["terminal_receipt_sha256"] = terminal["receipt_sha256"]
+        except (ProtocolError, UnicodeDecodeError, json.JSONDecodeError, OSError):
+            evidence["issues"].append("invalid-stable-terminal")
+    return evidence
+
+
+def ios_mutation_observation(operation, expected_plan_id):
+    issues = []
+    if not isinstance(operation, dict) or type(operation.get("schemaVersion")) is not int or \
+            operation.get("schemaVersion") != 1:
+        return "inspection-required", expected_plan_id, ["invalid-ios-journal"]
+    state, plan_id = operation.get("state"), operation.get("planID")
+    if state == "no_request" and plan_id == "":
+        return "not-started", expected_plan_id, issues
+    if not isinstance(plan_id, str) or not HEX64.fullmatch(plan_id):
+        return "inspection-required", expected_plan_id, ["invalid-ios-plan-id"]
+    if expected_plan_id is not None and plan_id != expected_plan_id:
+        issues.append("ios-plan-id-conflict")
+    if state == "mounted_resize_verified":
+        if not recovery_export.completed_resize_status(
+                operation, plan_id, QUALIFIED_DATA_BYTES):
+            issues.append("invalid-ios-completion")
+        return ("completed" if not issues else "inspection-required"), plan_id, issues
+    if state not in {"running", "kernel_returned", "stopped", "outcome_unknown",
+                     "kernel_error_outcome_unknown", "submitted"}:
+        issues.append("unknown-ios-journal-state")
+    return "inspection-required", plan_id, issues
+
+
+def linux_mutation_observation(plan, media):
+    try:
+        before = recovery.sha(recovery.decoded(plan["before"], recovery.BLOCK))
+        after = recovery.sha(recovery.decoded(plan["after"], recovery.BLOCK))
+    except (KeyError, TypeError, ValueError):
+        return "inspection-required", ["invalid-status-ticket"]
+    hashes = media.get("headerSHA256") if isinstance(media, dict) else None
+    if (media.get("pair") if isinstance(media, dict) else None) == "original" and hashes == [before, before]:
+        return "not-started", []
+    if (media.get("pair") if isinstance(media, dict) else None) == "proposed" and hashes == [after, after]:
+        return "completed", []
+    return "inspection-required", ["linux-media-needs-inspection"]
+
+
+def mutation_status_receipt(request, operation, plan_id, media_state, observation,
+                            stable, local_intent_sha256, issues):
+    if operation not in MUTATIONS:
+        raise ProtocolError("A mutation status receipt requires a named mutation.")
+    issues = sorted(set(issues + stable["issues"]))
+    started = stable["intent_present"] or local_intent_sha256 is not None
+    if media_state == "completed" and not issues:
+        state = "completed"
+    elif media_state == "not-started" and not started and not stable["terminal_present"] and not issues:
+        state = "not-started"
+    else:
+        state = "inspection-required"
+    record = {"kind": "resize-hfs.driver.mutation-status.v1", "schema": 1,
+              "operation": operation, "plan_id": plan_id, "state": state,
+              "observation_sha256": digest(observation),
+              "intent_receipt_sha256": stable["intent_receipt_sha256"],
+              "terminal_receipt_sha256": stable["terminal_receipt_sha256"],
+              "local_intent_sha256": local_intent_sha256,
+              "ledger_key": stable["ledger_key"], "issues": issues}
+    record["receipt_sha256"] = digest(record)
+    return record
 
 
 def status(request):
     result = {"records": {}}
-    plan = directory = None
+    plan = layout = directory = None
+    parsed_records, issues = {}, []
     if request.get("ticket"):
         _, plan, layout, directory = ticket_context(request)
-        result.update(planID=layout["planID"], records=local_records(directory))
+        records, parsed_records, local_issues = local_record_evidence(directory)
+        issues.extend(local_issues)
+        result.update(planID=layout["planID"], records=records)
     environment = request["environment"]
+    media_state, operation_name, media_error_sha256 = "unobserved", None, None
+    plan_id = layout["planID"] if layout is not None else request.get("plan_id")
     if environment == "linux":
         if plan is None or request.get("ssh") is None:
             raise ProtocolError("Linux status requires ticket and SSH fields.")
-        remote = remote_for(request)
-        linux_identity(request, remote)
-        result["media"] = recovery.run_linux(remote, plan, None, "inspect")
+        operation_name = "linux-apply"
+        try:
+            remote = remote_for(request)
+            linux_identity(request, remote)
+            result["media"] = recovery.run_linux(remote, plan, None, "inspect")
+            media_state, media_issues = linux_mutation_observation(plan, result["media"])
+            issues.extend(media_issues)
+        except (OSError, ValueError, KeyError, ProtocolError,
+                subprocess.SubprocessError) as error:
+            result["mediaError"] = str(error)
+            media_error_sha256 = digest(str(error).encode())
+            media_state = "inspection-required"
+            issues.append("linux-media-unavailable")
     elif environment == "ios":
         if request.get("ssh") is None:
             raise ProtocolError("iOS status requires SSH fields.")
-        with ios_session(request) as session:
-            result["inspection"] = checked_ios_identity(
-                request, session, json_command(session, ipad.UI_CLI + " inspect"))
-            result["operation"] = json_command(session, ipad.UI_CLI + " session status")
+        operation_name = "ios-shrink"
+        try:
+            with ios_session(request) as session:
+                result["inspection"] = checked_ios_identity(
+                    request, session, json_command(session, ipad.UI_CLI + " inspect"))
+                result["operation"] = json_command(session, ipad.UI_CLI + " session status")
+            media_state, observed_plan_id, ios_issues = ios_mutation_observation(
+                result["operation"], plan_id)
+            issues.extend(ios_issues)
+            if observed_plan_id is not None:
+                plan_id = observed_plan_id
+        except (OSError, ValueError, KeyError, ProtocolError,
+                subprocess.SubprocessError) as error:
+            result["mediaError"] = str(error)
+            media_error_sha256 = digest(str(error).encode())
+            media_state = "inspection-required"
+            issues.append("ios-media-unavailable")
+    elif plan is not None:
+        operation_name = "linux-apply"
+    if operation_name is None:
+        return Outcome(result)
+    stable = stable_mutation_evidence(request, operation_name, plan_id)
+    if plan_id is not None:
+        result["planID"] = plan_id
+    local_intent_sha256 = result["records"].get("write-intent.json", {}).get("sha256")
+    write_intent = parsed_records.get("write-intent.json")
+    if write_intent is not None and (
+            write_intent.get("planID") != plan_id or
+            (plan is not None and write_intent.get("plan") != plan)):
+        issues.append("local-intent-plan-conflict")
+    observation = {"environment": environment,
+                   "media_sha256": digest(result["media"]) if "media" in result else None,
+                   "media_error_sha256": media_error_sha256,
+                   "device_operation_sha256": digest(result["operation"]) if "operation" in result else None,
+                   "records": result["records"],
+                   "stable_intent_sha256": stable["intent_sha256"],
+                   "stable_terminal_sha256": stable["terminal_sha256"]}
+    normalized = mutation_status_receipt(
+        request, operation_name, plan_id, media_state, observation, stable,
+        local_intent_sha256, issues)
+    result["mutationStatus"] = normalized
+    if normalized["state"] == "inspection-required":
+        return Outcome(result, "blocked-inspection", "inspect-media")
     return Outcome(result)
 
 
