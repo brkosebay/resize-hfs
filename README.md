@@ -60,7 +60,7 @@ publisher signature or build-system attestation over that file supplies
 authenticity; the archive's own hashes supply integrity.
 
 The manifest requires `orchard.recovery-identity.v1`. Orchard revision
-`e34252259221c1cb423a72059c8597971bf7b2fa` qualifies this capability. Its
+`044a63c6caaa412f81be852394f746c73b0bfbec` qualifies this capability. Its
 recovery publishes the protected P105 identity record before binding the USB
 gadget. The record binds the one-boot `/install/ecid` selected by Orchard Tools
 in DFU to profile `p105ap` and the current kernel boot ID. The bundle consumes
