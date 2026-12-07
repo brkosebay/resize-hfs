@@ -34,6 +34,15 @@ int sample_shrink_boundary(int fd, const struct data_snapshot *s, uint64_t floor
     return ok;
 }
 int inspect_mounted(void) { return 0; }
+int read_sysctl_string(const char *key, char *buffer, size_t capacity) {
+    const char *value = !strcmp(key, "hw.machine") ?
+        (configured("wrong-product") ? "iPad3,1" : "iPad2,5") :
+        !strcmp(key, "kern.osversion") ?
+        (configured("wrong-build") ? "13G37" : "13G36") : NULL;
+    if (!value || strlen(value) + 1 > capacity) return 0;
+    memcpy(buffer, value, strlen(value) + 1);
+    return 1;
+}
 int read_platform_ecid(uint64_t *ecid) {
     if (configured("missing-ecid")) return 0;
     *ecid = configured("wrong-ecid") ? UINT64_C(0x123456789abd) : UINT64_C(0x123456789abc);

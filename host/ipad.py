@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -15,15 +16,22 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 import usbmux
+from capture_headers import bounded_output
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "device/ios9"
 INSTALLED = "/private/var/root/resize-hfs"
 UI_CLI = "/usr/libexec/resize-hfs-cli"
 UI_PACKAGE = ROOT / ".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb"
+UI_PACKAGE_NAME = "ca.resize-hfs.app"
+UI_PACKAGE_VERSION = "0.1"
+UI_PACKAGE_ARCHITECTURE = "iphoneos-arm"
+UI_PACKAGE_MAX_BYTES = 32 << 20
+UI_WORKER_MAX_BYTES = 4 << 20
 READER_SHA256 = "f32d4d7f8bd998d88c38106c864976ac847d1437c2efd28af915a77e85bfee9a"
 DATA_BINARY = NATIVE / ".build/resize-hfs"
 QUALIFIED_DATA_SHA256 = "94c2dd8328049ad229154756e867cfb0548b6237025d8340a409656111b8468e"
@@ -61,6 +69,10 @@ class Session:
 
     def command(self, command, **kwargs):
         return run(["ssh", "-T", *self.options, self.peer, command], **kwargs)
+
+    def bounded(self, command, limit, operation, timeout=20):
+        return bounded_output(
+            ["ssh", "-T", *self.options, self.peer, command], limit, operation, timeout=timeout)
 
     def sftp(self, commands, **options):
         run(["sftp", "-q", *self.options, "-b", "-", self.peer], input=commands.encode(),
@@ -137,6 +149,304 @@ def sftp_path(path):
     if any(c in value for c in "\r\n\0"):
         raise ValueError("SFTP path contains a control character.")
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def bounded_session_output(session, command, limit, operation, timeout=20):
+    if callable(getattr(type(session), "bounded", None)):
+        raw = session.bounded(command, limit, operation, timeout=timeout)
+    else:
+        raw = session.command(command, capture_output=True, timeout=timeout).stdout
+    if len(raw) > limit:
+        raise ValueError(f"{operation} exceeded its output limit.")
+    return raw
+
+
+def ar_members(data):
+    if not data.startswith(b"!<arch>\n"):
+        raise ValueError("The iOS package is not a Debian ar archive.")
+    at, result = 8, {}
+    while at < len(data):
+        if at + 60 > len(data):
+            raise ValueError("The iOS package has a truncated ar header.")
+        header = data[at:at + 60]
+        if header[58:60] != b"`\n":
+            raise ValueError("The iOS package has an invalid ar header.")
+        try:
+            name = header[:16].decode("ascii").strip().rstrip("/")
+            size = int(header[48:58].decode("ascii").strip())
+        except (UnicodeDecodeError, ValueError) as error:
+            raise ValueError("The iOS package has invalid ar metadata.") from error
+        at += 60
+        if not name or name in result or size < 0 or at + size > len(data):
+            raise ValueError("The iOS package has invalid ar members.")
+        result[name] = data[at:at + size]
+        at += size
+        if size % 2:
+            if at >= len(data) or data[at:at + 1] != b"\n":
+                raise ValueError("The iOS package has invalid ar padding.")
+            at += 1
+    if at != len(data):
+        raise ValueError("The iOS package has invalid ar padding.")
+    return result
+
+
+def tar_member(archive, name, limit):
+    candidates = {name, "./" + name}
+    found = [member for member in archive.getmembers() if member.name in candidates]
+    if len(found) != 1 or not found[0].isfile() or not 0 < found[0].size <= limit:
+        raise ValueError(f"The iOS package does not contain a bounded {name} file.")
+    opened = archive.extractfile(found[0])
+    if opened is None:
+        raise ValueError(f"The iOS package cannot read {name}.")
+    data = opened.read(limit + 1)
+    if len(data) != found[0].size:
+        raise ValueError(f"The iOS package has an invalid {name} file.")
+    return found[0], data
+
+
+def validate_tar_members(archive):
+    seen = set()
+    for member in archive.getmembers():
+        name = member.name[2:] if member.name.startswith("./") else member.name
+        name = name.rstrip("/")
+        parts = name.split("/") if name else []
+        if (not name or name.startswith("/") or any(part in {"", ".", ".."} for part in parts) or
+                name in seen or not (member.isfile() or member.isdir())):
+            raise ValueError("The iOS package contains an unsafe or duplicate tar member.")
+        seen.add(name)
+
+
+def unique_json_object(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("The release manifest contains a duplicate JSON key.")
+        result[name] = value
+    return result
+
+
+def control_fields(raw):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("The iOS package control file is not UTF-8.") from error
+    if not text.endswith("\n") or "\r" in text or "\0" in text:
+        raise ValueError("The iOS package control file has invalid text.")
+    result, current = {}, None
+    for line in text.splitlines():
+        if line.startswith((" ", "\t")):
+            if current is None:
+                raise ValueError("The iOS package control file has an invalid continuation.")
+            result[current] += "\n" + line[1:]
+            continue
+        matched = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9-]*): ([^\r\n]+)", line)
+        if matched is None or matched.group(1) in result:
+            raise ValueError("The iOS package control file has invalid or duplicate fields.")
+        current = matched.group(1)
+        result[current] = matched.group(2)
+    return result
+
+
+def protected_file_bytes(path, limit, description):
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError(f"The {description} must be a protected current-user regular file.")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+    finally:
+        os.close(fd)
+    if not 0 < len(data) <= limit:
+        raise ValueError(f"The {description} size is invalid.")
+    return data
+
+
+def inspect_ui_package(data):
+    if not 0 < len(data) <= UI_PACKAGE_MAX_BYTES:
+        raise ValueError("The iOS package size is invalid.")
+    members = ar_members(data)
+    if (set(members) != {"debian-binary", "control.tar.gz", "data.tar.gz"} or
+            members["debian-binary"] != b"2.0\n"):
+        raise ValueError("The iOS package has invalid Debian members.")
+    with tarfile.open(fileobj=io.BytesIO(members["control.tar.gz"]), mode="r:gz") as control:
+        validate_tar_members(control)
+        _, fields = tar_member(control, "control", 8192)
+    document = control_fields(fields)
+    metadata = {name: document.get(name) for name in ("Package", "Version", "Architecture")}
+    if metadata != {"Package": UI_PACKAGE_NAME, "Version": UI_PACKAGE_VERSION,
+                    "Architecture": UI_PACKAGE_ARCHITECTURE}:
+        raise ValueError("The iOS package identity is not the qualified Resize HFS package.")
+    with tarfile.open(fileobj=io.BytesIO(members["data.tar.gz"]), mode="r:gz") as payload:
+        validate_tar_members(payload)
+        worker, worker_data = tar_member(payload, "usr/libexec/resize-hfs-cli", UI_WORKER_MAX_BYTES)
+        bridge, _ = tar_member(payload, "usr/libexec/resize-hfs-bridge", UI_WORKER_MAX_BYTES)
+        tar_member(payload, "Library/LaunchDaemons/ca.resize-hfs.storage.plist", 65536)
+    if (worker.mode & 0o111 == 0 or bridge.mode & 0o111 == 0 or
+            b"start-bound" not in worker_data or b"identity-bound" not in worker_data):
+        raise ValueError("The iOS package lacks its executable unit-bound protocol worker.")
+    evidence = {"package": UI_PACKAGE_NAME, "version": UI_PACKAGE_VERSION,
+                "architecture": UI_PACKAGE_ARCHITECTURE,
+                "package_sha256": hashlib.sha256(data).hexdigest(),
+                "worker_sha256": hashlib.sha256(worker_data).hexdigest(),
+                "worker_bytes": len(worker_data)}
+    return evidence, worker_data
+
+
+def ui_package_evidence(path=UI_PACKAGE):
+    path = Path(path)
+    data = protected_file_bytes(path, UI_PACKAGE_MAX_BYTES, "bundled iOS package")
+    evidence, worker = inspect_ui_package(data)
+    manifest = ROOT / "MANIFEST.json"
+    if manifest.exists() or manifest.is_symlink():
+        try:
+            raw_manifest = protected_file_bytes(manifest, 1 << 20, "release manifest")
+            document = json.loads(raw_manifest, object_pairs_hook=unique_json_object)
+            artifact = document["artifacts"]["ios_package"]
+        except (KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError("The release manifest has invalid iOS package evidence.") from error
+        expected = {"path": ".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb",
+                    "package_version": evidence["version"],
+                    "sha256": evidence["package_sha256"],
+                    "worker_command": "session start-bound",
+                    "identity_command": "identity-bound",
+                    "worker_sha256": evidence["worker_sha256"]}
+        if artifact != expected:
+            raise ValueError("The bundled iOS package differs from the release manifest.")
+    return data, evidence, worker
+
+
+PACKAGE_STATUS_COMMAND = r'''if [ ! -x /usr/bin/dpkg-query ]; then
+    printf 'unavailable\n'
+else
+    value=$(/usr/bin/dpkg-query -W -f='${Status}\n${Package}\n${Version}\n' ca.resize-hfs.app 2>/dev/null)
+    code=$?
+    case "$code" in
+        0) printf 'present\n%s\n' "$value" ;;
+        1) printf 'absent\n' ;;
+        *) exit "$code" ;;
+    esac
+fi'''
+
+
+def remote_package_status(session):
+    raw = bounded_session_output(
+        session, PACKAGE_STATUS_COMMAND, 512, "Installed Resize HFS package query")
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError("The installed package query returned invalid text.") from error
+    if lines == ["absent"]:
+        return {"present": False}
+    if lines == ["unavailable"]:
+        raise ValueError("The iOS package database is unavailable.")
+    if (len(lines) != 4 or lines[0] != "present" or lines[2] != UI_PACKAGE_NAME or
+            not re.fullmatch(r"[A-Za-z0-9.+:~-]{1,64}", lines[3]) or
+            not re.fullmatch(r"[a-z ]{3,64}", lines[1])):
+        raise ValueError("The installed package query returned an invalid identity.")
+    return {"present": True, "status": lines[1], "package": lines[2], "version": lines[3]}
+
+
+def remote_path_state(session, path):
+    quoted = shlex.quote(path)
+    command = (f"if [ -L {quoted} ]; then printf 'unsafe\\n'; "
+               f"elif [ -f {quoted} ] && [ -x {quoted} ]; then "
+               f"/usr/bin/stat -f 'present %u %Lp %l %z' {quoted}; "
+               f"elif [ -e {quoted} ]; then printf 'unsafe\\n'; else printf 'absent\\n'; fi")
+    raw = bounded_session_output(session, command, 128, "Installed Resize HFS worker query")
+    if raw == b"absent\n":
+        return {"state": "absent"}
+    if raw == b"unsafe\n":
+        raise ValueError("The installed Resize HFS worker path is unsafe.")
+    try:
+        lines = raw.decode("ascii").splitlines()
+        words = lines[0].split() if len(lines) == 1 else []
+        values = [int(value) for value in words[1:]]
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ValueError("The installed Resize HFS worker query returned invalid data.") from error
+    if len(words) != 5 or words[0] != "present" or len(values) != 4:
+        raise ValueError("The installed Resize HFS worker query returned invalid data.")
+    return {"state": "present", "uid": values[0], "mode": values[1],
+            "links": values[2], "bytes": values[3]}
+
+
+def remote_file_bytes(session, path, expected_bytes, operation):
+    if not 0 < expected_bytes <= UI_PACKAGE_MAX_BYTES:
+        raise ValueError("The expected remote file size is invalid.")
+    quoted = shlex.quote(path)
+    command = (f"test ! -L {quoted} && test -f {quoted} && "
+               f"exec /bin/dd if={quoted} bs={expected_bytes + 1} count=1 2>/dev/null")
+    return bounded_session_output(session, command, expected_bytes + 1, operation, timeout=30)
+
+
+def installed_ui_state(session, evidence):
+    package = remote_package_status(session)
+    worker = remote_path_state(session, UI_CLI)
+    worker_sha = None
+    if worker["state"] == "present":
+        raw = remote_file_bytes(
+            session, UI_CLI, evidence["worker_bytes"], "Installed Resize HFS worker readback")
+        worker_sha = hashlib.sha256(raw).hexdigest()
+    return {"package": package, "worker": worker, "worker_sha256": worker_sha}
+
+
+def exact_ui_state(state, evidence):
+    return (state["package"] == {"present": True, "status": "install ok installed",
+                                  "package": evidence["package"], "version": evidence["version"]} and
+            state["worker"] == {"state": "present", "uid": 0, "mode": 700, "links": 1,
+                                "bytes": evidence["worker_bytes"]} and
+            state["worker_sha256"] == evidence["worker_sha256"])
+
+
+def prepare_ui_package(session, ecid, package_path=UI_PACKAGE, snapshot=None):
+    if not isinstance(ecid, str) or not re.fullmatch(r"0x[0-9a-f]{8,16}", ecid):
+        raise ValueError("The installation ECID is invalid.")
+    package_data, evidence, worker_data = snapshot or ui_package_evidence(package_path)
+    state = installed_ui_state(session, evidence)
+    installed = False
+    if not exact_ui_state(state, evidence):
+        token = secrets.token_hex(12)
+        staged = "/private/var/root/resize-hfs-orchard-" + token + ".deb"
+        identity_worker = "/private/var/root/resize-hfs-identity-" + token
+        local_package = session.directory / ("ios-package-" + token + ".deb")
+        local_worker = session.directory / ("identity-worker-" + token)
+        local_package.write_bytes(package_data)
+        local_package.chmod(0o600)
+        local_worker.write_bytes(worker_data)
+        local_worker.chmod(0o700)
+        try:
+            session.sftp(
+                f"put {sftp_path(local_package)} {staged}\nchmod 600 {staged}\n"
+                f"put {sftp_path(local_worker)} {identity_worker}\nchmod 700 {identity_worker}\n",
+                timeout=30)
+            if remote_file_bytes(
+                    session, staged, len(package_data), "Staged Resize HFS package readback") != package_data:
+                raise ValueError("The staged iOS package differs from the bundled package.")
+            if remote_file_bytes(
+                    session, identity_worker, len(worker_data),
+                    "Staged Resize HFS identity worker readback") != worker_data:
+                raise ValueError("The staged identity worker differs from the bundled protocol worker.")
+            command = (identity_worker + " identity-bound " + ecid.removeprefix("0x") +
+                       " >/dev/null && exec /usr/bin/dpkg -i " + staged)
+            bounded_session_output(
+                session, command, 256 << 10, "Resize HFS package installation", timeout=120)
+            installed = True
+        finally:
+            try:
+                session.sftp(f"-rm {staged}\n-rm {identity_worker}\n", timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        state = installed_ui_state(session, evidence)
+    if not exact_ui_state(state, evidence):
+        raise ValueError("The installed iOS package failed identity or worker verification.")
+    return {"kind": "resize-hfs.ios-prepare.v1", "schema": 1,
+            "action": "installed" if installed else "already-current",
+            "package": evidence["package"], "version": evidence["version"],
+            "architecture": evidence["architecture"], "workerBytes": evidence["worker_bytes"],
+            "packageSHA256": evidence["package_sha256"],
+            "installedNativeHelperSHA256": state["worker_sha256"],
+            "protocolWorkerSHA256": evidence["worker_sha256"]}
 
 
 def install(session, binary):

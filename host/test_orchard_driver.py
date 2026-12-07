@@ -22,6 +22,12 @@ OTHER_PLAN_ID = "2" * 64
 BOOT_ID = "12345678-1234-4234-8234-123456789abc"
 DARWIN_IDENTITY = b'  | "unique-chip-id" = <bc9a785634120000>\n'
 REAL_HANDLER = object()
+IOS_WORKER = b"fixture start-bound identity-bound worker"
+IOS_PACKAGE = b"fixture deb"
+IOS_EVIDENCE = {"package": "ca.resize-hfs.app", "version": "0.1",
+                "architecture": "iphoneos-arm", "package_sha256": hashlib.sha256(IOS_PACKAGE).hexdigest(),
+                "worker_sha256": hashlib.sha256(IOS_WORKER).hexdigest(), "worker_bytes": len(IOS_WORKER)}
+IOS_SNAPSHOT = (IOS_PACKAGE, IOS_EVIDENCE, IOS_WORKER)
 
 
 def linux_wire(*, profile="p105ap", ecid=ECID, boot_id=BOOT_ID, uid=0, mode=0o600,
@@ -61,6 +67,8 @@ class DriverTests(unittest.TestCase):
         }
         if operation != "status":
             request["ssh"] = {"alias": "root@test", "config": str(self.config)}
+        if operation == "ios-prepare":
+            request["environment"] = "ios"
         if operation in {"ios-plan", "ios-shrink"}:
             request["target_bytes"] = 40 << 30
         if operation in {"ios-shrink", "linux-apply"}:
@@ -100,6 +108,9 @@ class DriverTests(unittest.TestCase):
     def run_one(self, request, handler=REAL_HANDLER, *, ticket_plan_id=None):
         output, errors = io.StringIO(), io.StringIO()
         with ExitStack() as stack:
+            if request["operation"] == "ios-prepare":
+                stack.enter_context(patch.object(
+                    driver.ipad, "ui_package_evidence", return_value=IOS_SNAPSHOT))
             if handler is not REAL_HANDLER:
                 stack.enter_context(patch.dict(driver.HANDLERS, {request["operation"]: handler}))
             if "ticket" in request:
@@ -304,6 +315,73 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(
             intent["admission"]["dispatch_identity"],
             {"mechanism": "resize-hfs-cli:session-start-bound", "expected_ecid": ECID_TEXT})
+
+    def test_ios_prepare_binds_package_worker_and_live_identity(self):
+        request = self.request("ios-prepare")
+        prepared = {"kind": "resize-hfs.ios-prepare.v1", "schema": 1,
+                    "action": "already-current", "package": "ca.resize-hfs.app",
+                    "version": "0.1", "architecture": "iphoneos-arm",
+                    "workerBytes": len(IOS_WORKER),
+                    "packageSHA256": IOS_EVIDENCE["package_sha256"],
+                    "installedNativeHelperSHA256": IOS_EVIDENCE["worker_sha256"],
+                    "protocolWorkerSHA256": IOS_EVIDENCE["worker_sha256"]}
+        commands = []
+
+        class Session:
+            def bounded(self, command, limit, operation, timeout=20):
+                commands.append((command, limit, operation, timeout))
+                if command == driver.DARWIN_IDENTITY_COMMAND:
+                    return DARWIN_IDENTITY
+                if command == "/usr/sbin/sysctl -n hw.machine kern.osversion":
+                    return b"iPad2,5\n13G36\n"
+                if command.endswith(" identity-bound 123456789abc"):
+                    return json.dumps({"schemaVersion": 1, "scope": "device_identity",
+                                       "productType": "iPad2,5", "buildVersion": "13G36",
+                                       "ecid": ECID_TEXT}).encode()
+                if command.endswith(" inspect"):
+                    return json.dumps({"schemaVersion": 1, "scope": "mounted_geometry",
+                                       "productType": "iPad2,5", "buildVersion": "13G36"}).encode()
+                raise AssertionError(command)
+
+        manager = MagicMock()
+        session = Session()
+        manager.__enter__.return_value = session
+        manager.__exit__.return_value = False
+        with patch.object(driver, "ios_session", return_value=manager), \
+                patch.object(driver.ipad, "prepare_ui_package", return_value=prepared) as prepare:
+            ok, events, errors = self.run_one(request)
+        self.assertTrue(ok)
+        self.assertEqual(errors, "")
+        prepare.assert_called_once_with(session, ECID_TEXT, snapshot=IOS_SNAPSHOT)
+        result = events[-1]["result"]
+        self.assertEqual(result["packageSHA256"], IOS_EVIDENCE["package_sha256"])
+        self.assertEqual(result["protocolWorkerSHA256"], IOS_EVIDENCE["worker_sha256"])
+        self.assertEqual(result["installedNativeHelperSHA256"], IOS_EVIDENCE["worker_sha256"])
+        self.assertEqual(result["identity"]["ecid"], ECID_TEXT)
+        self.assertRegex(result["inspectionSHA256"], r"^[0-9a-f]{64}$")
+        terminal = next(self.records.rglob("ios-prepare.terminal.json"))
+        saved = json.loads(terminal.read_bytes())
+        self.assertEqual(saved["result"], result)
+        self.assertEqual(len(commands), 4)
+
+    def test_ios_prepare_rejects_wrong_identity_before_install(self):
+        with patch.object(driver.ipad, "ui_package_evidence", return_value=IOS_SNAPSHOT):
+            request = driver.validate_request(self.request("ios-prepare"), 1)
+
+        class Session:
+            def bounded(self, command, _limit, _operation, timeout=20):
+                if command == driver.DARWIN_IDENTITY_COMMAND:
+                    return b'"unique-chip-id" = <bd9a785634120000>\n'
+                raise AssertionError(command)
+
+        manager = MagicMock()
+        manager.__enter__.return_value = Session()
+        manager.__exit__.return_value = False
+        with patch.object(driver, "ios_session", return_value=manager), \
+                patch.object(driver.ipad, "prepare_ui_package") as prepare, \
+                self.assertRaises(driver.ProtocolError):
+            driver.ios_prepare(request)
+        prepare.assert_not_called()
 
     def test_ticket_plan_rejection_happens_before_intent_or_ios_session(self):
         request = self.request("ios-shrink", ticket=str(self.ticket))

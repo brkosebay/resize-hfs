@@ -217,6 +217,20 @@ class DataCLI(unittest.TestCase):
             time.sleep(.015)
         self.assertGreaterEqual((self.work / "calls").read_text().count("call\n"), 1)
 
+    def test_identity_command_binds_ecid_before_opening_data(self):
+        identity = json.loads(self.invoke("identity").stdout)
+        self.assertEqual(identity, {"schemaVersion": 1, "scope": "device_identity",
+                                   "productType": "iPad2,5", "buildVersion": "13G36",
+                                   "ecid": "0x123456789abc"})
+        self.assertEqual(json.loads(self.invoke(
+            "identity-bound", "123456789abc").stdout), identity)
+        for ecid, mode in (("123456789abd", ""), ("123456789abc", "wrong-ecid"),
+                           ("123456789abc", "missing-ecid")):
+            with self.subTest(ecid=ecid, mode=mode):
+                self.invoke("identity-bound", ecid, mode=mode, success=False)
+        self.assertFalse((self.work / "calls").exists())
+        self.assertEqual(sorted(path.name for path in self.work.iterdir()), ["source", "target"])
+
     def test_session_crash_after_kernel_call_recovers_observed_boundary(self):
         token = self.session("plan", TARGET)["planID"]
         self.session("apply", TARGET, token, mode="crash-after", success=False)

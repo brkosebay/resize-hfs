@@ -42,8 +42,18 @@ Credential-shaped request fields are rejected at every nesting level.
 
 ## Operations
 
-Protocol 1 supports `ios-plan`, `ios-shrink`, `native-prove`,
+Protocol 1 supports `ios-prepare`, `ios-plan`, `ios-shrink`, `native-prove`,
 `linux-preflight`, `linux-apply`, `ios-verify` and `status`.
+
+`ios-prepare` admits one protected bundled Debian package, freezes its package
+and worker bytes, and uses the frozen SSH transport. It queries the package
+database and reads the installed helper through bounded commands. An exact
+package identity, version, root-owned mode-0700 helper and helper digest make
+the operation idempotent. When installation is needed, the driver reads the
+staged package and worker back before one remote shell runs the staged
+`identity-bound` worker immediately before `dpkg`. The result records the
+package SHA-256, bundled protocol-worker SHA-256 and installed native-helper
+SHA-256. No password or credential enters a request or receipt.
 
 `ios-plan` returns the mounted worker's reviewed plan. `ios-shrink` recomputes
 that plan in the same iOS session and publishes its stable intent immediately
@@ -85,9 +95,10 @@ regular file at mode 0600 whose JSON has exactly `profile`, `ecid` and
 `boot_id`. The profile is `p105ap`, the ECID is an integer equal to the target,
 and the boot ID is a canonical UUID.
 
-The P105 recovery bundle publishes this record before its storage fence and
-before SSH or USB. Its producer binds the host-selected DFU ECID from the
-protected one-boot add-on to the canonical P105AP profile and current boot ID.
+The P105 recovery establishes its storage fence, publishes this record through
+the C receiver, then exposes SSH and USB. Its producer binds the host-selected
+DFU ECID from the protected one-boot add-on to the canonical P105AP profile and
+current boot ID.
 A readable malformed or conflicting ADT stops publication. Resize HFS consumes
 the protected record and does not infer an ECID from model, capacity or an SSH
 alias.

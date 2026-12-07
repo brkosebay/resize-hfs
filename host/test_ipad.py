@@ -7,11 +7,194 @@ from pathlib import Path
 import shlex
 import struct
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import ipad
+
+
+def archive_bytes(entries):
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        for name, data, mode, kind in entries:
+            member = tarfile.TarInfo(name)
+            member.mode = mode
+            member.type = kind
+            if kind == tarfile.REGTYPE:
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+            else:
+                archive.addfile(member)
+    return output.getvalue()
+
+
+def ar_bytes(entries):
+    output = bytearray(b"!<arch>\n")
+    for name, data in entries:
+        header = (f"{name + '/':<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n").encode()
+        if len(header) != 60:
+            raise AssertionError("invalid test ar header")
+        output.extend(header)
+        output.extend(data)
+        if len(data) % 2:
+            output.extend(b"\n")
+    return bytes(output)
+
+
+def ios_package(*, version="0.1", extra_payload=()):
+    control = (f"Package: {ipad.UI_PACKAGE_NAME}\nVersion: {version}\n"
+               f"Architecture: {ipad.UI_PACKAGE_ARCHITECTURE}\n").encode()
+    control_tar = archive_bytes((("./control", control, 0o644, tarfile.REGTYPE),))
+    worker = b"portable worker with session start-bound and identity-bound commands"
+    payload = (("./usr/libexec/resize-hfs-cli", worker, 0o700, tarfile.REGTYPE),
+               ("./usr/libexec/resize-hfs-bridge", b"bridge", 0o700, tarfile.REGTYPE),
+               ("./Library/LaunchDaemons/ca.resize-hfs.storage.plist", b"plist", 0o644,
+                tarfile.REGTYPE), *extra_payload)
+    data_tar = archive_bytes(payload)
+    package = ar_bytes((("debian-binary", b"2.0\n"), ("control.tar.gz", control_tar),
+                        ("data.tar.gz", data_tar)))
+    return package, worker
+
+
+class DriverPackageTests(unittest.TestCase):
+    def test_package_evidence_binds_deb_metadata_and_worker(self):
+        package, worker = ios_package()
+        evidence, extracted = ipad.inspect_ui_package(package)
+        self.assertEqual(extracted, worker)
+        self.assertEqual(evidence, {
+            "package": ipad.UI_PACKAGE_NAME, "version": ipad.UI_PACKAGE_VERSION,
+            "architecture": ipad.UI_PACKAGE_ARCHITECTURE,
+            "package_sha256": hashlib.sha256(package).hexdigest(),
+            "worker_sha256": hashlib.sha256(worker).hexdigest(),
+            "worker_bytes": len(worker)})
+
+    def test_package_parser_rejects_wrong_identity_and_unsafe_members(self):
+        with self.assertRaisesRegex(ValueError, "identity"):
+            ipad.inspect_ui_package(ios_package(version="0.2")[0])
+        unsafe = ("./../escape", b"payload", 0o644, tarfile.REGTYPE)
+        with self.assertRaisesRegex(ValueError, "unsafe"):
+            ipad.inspect_ui_package(ios_package(extra_payload=(unsafe,))[0])
+        symlink = ("./usr/libexec/other", b"", 0o700, tarfile.SYMTYPE)
+        with self.assertRaisesRegex(ValueError, "unsafe"):
+            ipad.inspect_ui_package(ios_package(extra_payload=(symlink,))[0])
+        package, _ = ios_package()
+        duplicate = package + package[8:]
+        with self.assertRaises(ValueError):
+            ipad.inspect_ui_package(duplicate)
+
+    def test_release_manifest_must_bind_both_worker_commands(self):
+        package, worker = ios_package()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            path = root / ".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(package)
+            artifact = {
+                "path": ".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb",
+                "package_version": "0.1", "sha256": hashlib.sha256(package).hexdigest(),
+                "worker_command": "session start-bound", "identity_command": "identity-bound",
+                "worker_sha256": hashlib.sha256(worker).hexdigest()}
+            (root / "MANIFEST.json").write_text(json.dumps({"artifacts": {"ios_package": artifact}}))
+            with patch.object(ipad, "ROOT", root):
+                snapshot = ipad.ui_package_evidence(path)
+                self.assertEqual(snapshot[0], package)
+                artifact.pop("identity_command")
+                (root / "MANIFEST.json").write_text(
+                    json.dumps({"artifacts": {"ios_package": artifact}}))
+                with self.assertRaisesRegex(ValueError, "differs"):
+                    ipad.ui_package_evidence(path)
+
+    def test_bounded_session_rejects_hostile_output(self):
+        class Hostile:
+            def bounded(self, _command, limit, _operation, timeout=20):
+                return b"x" * (limit + 1)
+        with self.assertRaisesRegex(ValueError, "output limit"):
+            ipad.remote_package_status(Hostile())
+
+    def test_prepare_installs_once_and_repairs_changed_helper(self):
+        package, worker = ios_package()
+        evidence, _ = ipad.inspect_ui_package(package)
+        snapshot = package, evidence, worker
+        with tempfile.TemporaryDirectory() as work:
+            session = PackageSession(Path(work), worker)
+            first = ipad.prepare_ui_package(session, "0x123456789abc", snapshot=snapshot)
+            self.assertEqual(first["action"], "installed")
+            self.assertEqual(session.installs, 1)
+            second = ipad.prepare_ui_package(session, "0x123456789abc", snapshot=snapshot)
+            self.assertEqual(second["action"], "already-current")
+            self.assertEqual(session.installs, 1)
+            session.installed_worker = b"changed" + worker[7:]
+            repaired = ipad.prepare_ui_package(session, "0x123456789abc", snapshot=snapshot)
+            self.assertEqual(repaired["action"], "installed")
+            self.assertEqual(session.installs, 2)
+
+    def test_prepare_stops_before_dpkg_on_readback_or_identity_failure(self):
+        package, worker = ios_package()
+        evidence, _ = ipad.inspect_ui_package(package)
+        snapshot = package, evidence, worker
+        with tempfile.TemporaryDirectory() as work:
+            session = PackageSession(Path(work), worker)
+            session.corrupt_readback = True
+            with self.assertRaisesRegex(ValueError, "staged iOS package differs"):
+                ipad.prepare_ui_package(session, "0x123456789abc", snapshot=snapshot)
+            self.assertEqual(session.installs, 0)
+        with tempfile.TemporaryDirectory() as work:
+            session = PackageSession(Path(work), worker, ecid="0x123456789abd")
+            with self.assertRaises(subprocess.CalledProcessError):
+                ipad.prepare_ui_package(session, "0x123456789abc", snapshot=snapshot)
+            self.assertEqual(session.installs, 0)
+
+
+class PackageSession:
+    def __init__(self, directory, worker, ecid="0x123456789abc"):
+        self.directory = directory
+        self.worker = worker
+        self.ecid = ecid
+        self.installed_worker = None
+        self.package_installed = False
+        self.remote = {}
+        self.installs = 0
+        self.corrupt_readback = False
+
+    def sftp(self, batch, **_options):
+        for line in batch.splitlines():
+            action, *arguments = shlex.split(line)
+            if action == "put":
+                self.remote[arguments[1]] = Path(arguments[0]).read_bytes()
+            elif action == "-rm":
+                self.remote.pop(arguments[0], None)
+            elif action != "chmod":
+                raise AssertionError(line)
+
+    def bounded(self, command, _limit, _operation, timeout=20):
+        if command == ipad.PACKAGE_STATUS_COMMAND:
+            if not self.package_installed:
+                return b"absent\n"
+            return b"present\ninstall ok installed\nca.resize-hfs.app\n0.1\n"
+        if command.startswith("if [ -L "):
+            if self.installed_worker is None:
+                return b"absent\n"
+            return f"present 0 700 1 {len(self.installed_worker)}\n".encode()
+        if "exec /bin/dd if=" in command:
+            path = command.split("exec /bin/dd if=", 1)[1].split(" ", 1)[0]
+            content = self.installed_worker if path == ipad.UI_CLI else self.remote[path]
+            if self.corrupt_readback and path.endswith(".deb"):
+                return b"x" * len(content)
+            return content
+        if " identity-bound " in command and "exec /usr/bin/dpkg -i" in command:
+            expected = "0x" + command.split(" identity-bound ", 1)[1].split(" ", 1)[0]
+            if expected != self.ecid:
+                raise subprocess.CalledProcessError(1, command)
+            identity_path = command.split(" identity-bound ", 1)[0]
+            if self.remote[identity_path] != self.worker:
+                raise AssertionError("identity worker changed")
+            self.installs += 1
+            self.package_installed = True
+            self.installed_worker = self.worker
+            return b"installed\n"
+        raise AssertionError(command)
 
 
 class AppInstallerTests(unittest.TestCase):

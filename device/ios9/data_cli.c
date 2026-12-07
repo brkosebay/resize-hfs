@@ -22,7 +22,7 @@
 static const char journal_name[] = ".resize-hfs-data-v1";
 static const char done_name[] = ".resize-hfs-data-done-v1";
 static const char usage[] =
-    "resize-hfs inspect | headers | plan --data-size 40GiB | apply PLAN_ID | status [PLAN_ID] | verify PLAN_ID | done PLAN_ID\n"
+    "resize-hfs identity | identity-bound ECID | inspect | headers | plan --data-size 40GiB | apply PLAN_ID | status [PLAN_ID] | verify PLAN_ID | done PLAN_ID\n"
     "resize-hfs session plan BYTES | session start|apply BYTES PLAN_ID | session start-bound BYTES PLAN_ID ECID | session status | session stop|verify|result|done PLAN_ID\n";
 
 struct receipt {
@@ -46,6 +46,22 @@ static int parse_ecid(const char *text, uint64_t *value) {
     if (!parsed || !end || *end) return 0;
     *value = (uint64_t)parsed;
     return (unsigned long long)*value == parsed;
+}
+
+static int report_identity(const char *expected) {
+    uint64_t observed = 0, wanted = 0;
+    char product[32], build[32];
+    if (!read_platform_ecid(&observed) ||
+        !read_sysctl_string("hw.machine", product, sizeof(product)) ||
+        !read_sysctl_string("kern.osversion", build, sizeof(build)) ||
+        (expected && (!parse_ecid(expected, &wanted) || observed != wanted))) {
+        fputs("The device identity differs from the bound request.\n", stderr);
+        return 0;
+    }
+    printf("{\"schemaVersion\":1,\"scope\":\"device_identity\","
+           "\"productType\":\"%s\",\"buildVersion\":\"%s\",\"ecid\":\"0x%llx\"}\n",
+           product, build, (unsigned long long)observed);
+    return 1;
 }
 
 static int write_all(int fd, const void *bytes, size_t size) {
@@ -284,6 +300,8 @@ static int command(const char *action, const char *wanted, int mount_fd, int dir
 
 int main(int argc, char **argv, char **environment) {
     if (argc == 2 && !strcmp(argv[1], "--help")) { fputs(usage, stdout); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "identity")) return report_identity(NULL) ? 0 : 1;
+    if (argc == 3 && !strcmp(argv[1], "identity-bound")) return report_identity(argv[2]) ? 0 : 1;
     if (argc == 2 && !strcmp(argv[1], "inspect")) return inspect_mounted();
     int bound_start = argc == 6 && !strcmp(argv[1], "session") &&
         !strcmp(argv[2], "start-bound") && valid_id(argv[4]);

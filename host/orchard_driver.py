@@ -15,6 +15,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from typing import Optional
@@ -26,7 +27,7 @@ from capture_headers import Remote
 
 
 PROTOCOL = 1
-OPERATIONS = {"ios-plan", "ios-shrink", "native-prove", "linux-preflight",
+OPERATIONS = {"ios-prepare", "ios-plan", "ios-shrink", "native-prove", "linux-preflight",
               "linux-apply", "ios-verify", "status"}
 MUTATIONS = {"ios-shrink", "linux-apply"}
 QUALIFIED_TARGET = {"board": "p105", "product": "iPad2,5", "build": "13G36"}
@@ -373,6 +374,16 @@ def validate_request(raw, cli_protocol):
     if environment not in {"local", "ios", "native", "linux"}:
         raise ProtocolError("environment must be local, ios, native or linux.")
     request["environment"] = environment
+    if operation == "ios-prepare":
+        if environment != "ios":
+            raise ProtocolError("ios-prepare requires environment ios.")
+        try:
+            snapshot = ipad.ui_package_evidence()
+        except (OSError, ValueError, tarfile.TarError) as error:
+            raise ProtocolError(f"The bundled iOS package failed validation: {error}") from error
+        request["_ios_package_snapshot"] = snapshot
+        request["_ios_package_sha256"] = snapshot[1]["package_sha256"]
+        request["_ios_worker_sha256"] = snapshot[1]["worker_sha256"]
     return request
 
 
@@ -434,8 +445,8 @@ def ios_session(request):
         yield ipad.Session(options, ssh["alias"], Path(directory))
 
 
-def json_command(session, command):
-    raw = session.command(command, capture_output=True).stdout
+def json_command(session, command, limit=1 << 20, operation="iOS helper response"):
+    raw = ipad.bounded_session_output(session, command, limit, operation)
     try:
         result = json.loads(raw, object_pairs_hook=unique_object)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -467,7 +478,8 @@ def checked_darwin_ecid(request, raw, environment):
 
 
 def ios_identity(request, session):
-    raw = session.command(DARWIN_IDENTITY_COMMAND, capture_output=True).stdout
+    raw = ipad.bounded_session_output(
+        session, DARWIN_IDENTITY_COMMAND, 65536, "iOS device-tree identity")
     return checked_darwin_ecid(request, raw, "ios")
 
 
@@ -544,6 +556,41 @@ def identity_matches_target(identity, target, environment):
                 identity["source"] == "/run/orchard/identity.json" and
                 identity["profile"] == "p105ap" and identity["boot_id"] == boot_id)
     return False
+
+
+def checked_ios_platform(request, session):
+    raw = ipad.bounded_session_output(
+        session, "/usr/sbin/sysctl -n hw.machine kern.osversion", 256,
+        "iOS product and build identity")
+    expected = (request["target"]["product"] + "\n" + request["target"]["build"] + "\n").encode()
+    if raw != expected:
+        raise ProtocolError("The live iOS product or build differs from the selected target.")
+
+
+def ios_prepare(request):
+    with ios_session(request) as session:
+        ios_identity(request, session)
+        checked_ios_platform(request, session)
+        result = ipad.prepare_ui_package(
+            session, request["target"]["ecid"], snapshot=request["_ios_package_snapshot"])
+        bound = json_command(
+            session,
+            f"{ipad.UI_CLI} identity-bound {request['target']['ecid'].removeprefix('0x')}",
+            4096, "Installed Resize HFS identity")
+        if (set(bound) != {"schemaVersion", "scope", "productType", "buildVersion", "ecid"} or
+                bound.get("schemaVersion") != 1 or bound.get("scope") != "device_identity" or
+                bound.get("productType") != request["target"]["product"] or
+                bound.get("buildVersion") != request["target"]["build"] or
+                bound.get("ecid") != request["target"]["ecid"]):
+            raise ProtocolError("The installed Resize HFS identity differs from the selected target.")
+        inspection = json_command(
+            session, ipad.UI_CLI + " inspect", operation="Installed Resize HFS inspection")
+        if (inspection.get("schemaVersion") != 1 or inspection.get("scope") != "mounted_geometry" or
+                inspection.get("productType") != request["target"]["product"] or
+                inspection.get("buildVersion") != request["target"]["build"]):
+            raise ProtocolError("The installed Resize HFS helper failed its mounted inspection.")
+    result.update(identity=bound, inspectionSHA256=digest(inspection))
+    return Outcome(result)
 
 
 def ios_plan(request):
@@ -677,7 +724,8 @@ def status(request):
     return Outcome(result)
 
 
-HANDLERS = {"ios-plan": ios_plan, "ios-shrink": ios_shrink, "native-prove": native_prove,
+HANDLERS = {"ios-prepare": ios_prepare, "ios-plan": ios_plan, "ios-shrink": ios_shrink,
+            "native-prove": native_prove,
             "linux-preflight": linux_preflight, "linux-apply": linux_apply,
             "ios-verify": ios_verify, "status": status}
 
@@ -689,6 +737,9 @@ def request_digest(request):
         binding["ticket_sha256"] = request["_ticket_sha256"]
     if request.get("_ssh_config_sha256"):
         binding["ssh_config_sha256"] = request["_ssh_config_sha256"]
+    if request.get("_ios_package_sha256"):
+        binding["ios_package_sha256"] = request["_ios_package_sha256"]
+        binding["ios_worker_sha256"] = request["_ios_worker_sha256"]
     return digest(binding)
 
 
