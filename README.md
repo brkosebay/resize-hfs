@@ -30,6 +30,11 @@ on hardware. The Mac walkthrough uses synthetic storage.
 The Swift tools also inspect saved headers or a paired USB device. A macOS
 image lab exercises the host HFS driver. [Resize APFS feature comparison](docs/resize-apfs-parity.md)
 
+Orchard can drive the multi-environment workflow through the versioned
+[`resize-hfs driver` JSON Lines protocol](docs/orchard-driver.md). The protocol
+binds every receipt to the selected device and stops uncertain storage writes
+at an inspection boundary.
+
 The November 2026 handover records the last verified iPad layout, the tested
 ARMv7 reader and how to resume after restoring the device. [P105 handover](docs/p105-handover.md)
 
