@@ -1,0 +1,145 @@
+{
+  "kind": "resize-hfs.p105-native-qualified-provenance.v1",
+  "schema": 1,
+  "target": {
+    "board": "p105",
+    "hardware_model": "p105ap",
+    "product": "iPad2,5",
+    "ios_build": "13G36",
+    "capacity_bytes": 64000000000
+  },
+  "ios_13g36": {
+    "ipsw_bytes": 1536525186,
+    "ipsw_sha256": "7c711cdbf8024f84def7e10de39e86df6cc2373ec3741f132cc52a74182505c7",
+    "build_manifest_sha256": "33e62d71db6944cc93333a262ec59004db837e17426674c15f8de31856cdb5ab"
+  },
+  "sources": {
+    "ios_kloader": {
+      "bytes": 52064,
+      "sha256": "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132",
+      "status": "qualified-local-binary",
+      "source_repository": "axi0mX/ios-kexec-utils",
+      "source_revision": "a1bbca8a8f2847d9c53070e76e0b5d093bda5993",
+      "source_sha256": "c64f3252118d65b0ab52f10c8eaadc1dd1d7a989352a6e497075f15fb174296a",
+      "source_rebuild_equivalence": "open"
+    },
+    "ibss_raw": {
+      "bytes": 77824,
+      "sha256": "e3003f7a7f42443e65aba517518941a13b0bf1a6a9f8a1af3a7570e1d4d03d21",
+      "producer_repository": "OrchardLinux/orchard",
+      "producer_revision": "56f9e4e10ba0d6410a5c1ea333577465c173010a",
+      "tools_revision": "b9210a6250fdd22b60d6df2366a7ef6d6900c523",
+      "device_toml_sha256": "8a4d2d6bb0de3ca80a2adfdd19131f61e4110b60e405ca7ff48deacec6714df6",
+      "boot_json_sha256": "3620511f335264dad1c6c997468f127f3e695f86b191cae74abb6a9fc355dfd5",
+      "command": "orchard fw build p105 --chain iboot-autogo"
+    },
+    "ibec_raw": {
+      "bytes": 282624,
+      "sha256": "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9",
+      "encrypted_component_sha256": "afa92863d38b6911424373037a50c7ec02bf859f2c8f0aa8f3a28037375164d7",
+      "decrypted_img3_sha256": "8b08d61e2d01a46eb16842a3f88e392c0e21cb79c91fdaa64446ef20b953ec73",
+      "stock_raw_sha256": "17020be7b0fa2d67637e00106254002084f9b51925ba1d91e10a95bf5101a0a8",
+      "iboot32patcher_sha256": "0e0e924051cc9ad5e4b00aa1bad75fe9fd97d92d10297dac06f641bdec7f64cb",
+      "bootargs": "rd=md0 -v amfi=0xff amfi_get_out_of_my_way=1 cs_enforcement_disable=1 pio-error=0 wdt=-1",
+      "producer_receipt_sha256": "bf4b6550e9f180f820a2e3430dfb835cf823b4af6d1db59ecfa0d1e0dd792e2f"
+    },
+    "base_ramdisk": {
+      "bytes": 33554524,
+      "sha256": "2d9be7ee2010ccb517e9fa1b71060091d7cb7ebfae3ec69b4f2d28bab77f44e9",
+      "raw_hfs_bytes": 33554432,
+      "raw_hfs_sha256": "a85545056ca332c2c4c25ff8dbae5c3d07babfe30c8a51543348d880404d2d87",
+      "hfs_base_offset": 64,
+      "trailing_container_bytes": 28,
+      "filesystem_signature_version_hex": "482b0004",
+      "allocation_block_bytes": 4096,
+      "allocation_blocks": 8192,
+      "image_receipt_sha256": "0655252acbda8eb1fb3cf1f51bbc3540b59795bc158499c7514373a35bc7e842",
+      "source_image_receipt_sha256": "f2fe01c744efc320dc14dea927ff65684c5202d32170fdddaec024cb20a6d8a0",
+      "source_image_review_sha256": "12bf645622428ae0a795ddee58e00f0be539362f6fc021fec0ddd9db95bdd9c2"
+    },
+    "devicetree_img3": {
+      "bytes": 79984,
+      "sha256": "28a95dec44e4307399b8dcd0064b154ed2a4adc89cea4d4034d830dcb99215f4",
+      "ipsw_path": "Firmware/all_flash/all_flash.p105ap.production/DeviceTree.p105ap.img3",
+      "encrypted_component_sha256": "7b563830e55dba9a5d2c038f431144efef940b8d1dde47cc533b43ecfd3187ee",
+      "decrypted_img3_sha256": "28a95dec44e4307399b8dcd0064b154ed2a4adc89cea4d4034d830dcb99215f4"
+    },
+    "kernelcache_img3": {
+      "bytes": 10730204,
+      "sha256": "e9dd002ab8b74c97af619e6ceee608649823d9a62579a2ce4b4031abf2d8d6d2",
+      "stock_raw_sha256": "8eae16f060a71d4f3790385951588f8198d0f21cdb74146f9750941a3d764125",
+      "v11_macho_sha256": "97de7799f8c722a0a714b28171c6009a27bb3c4248580e86797628799bbc4768",
+      "tfp0_patch_offset": 3133144,
+      "tfp0_before_hex": "00f09b80",
+      "tfp0_after_hex": "00bf00bf",
+      "final_macho_sha256": "5515f5f8bd664649e7bf1f3a941366c87c92f3b79fe9efa0c932a1ec4a396ec1",
+      "img3_template_sha256": "f8944f8e5d1020ecd729cd704f0bbe9cb232674d76953bca2c034000c8db6447",
+      "xpwntool_sha256": "52aac23eb67e3c5d771a17d9140a89dc88ed904bdb5a9ee32e7110c47ce1aaf3",
+      "producer_receipt_sha256": "415281a4048a4443934525fde1cf3ff1b96cef08f571495ece36524a7adb6454"
+    },
+    "recovery_marker": {
+      "bytes": 2472,
+      "sha256": "19c49e2f6ad6d6adac31bfddc360a52522c87db686c1acb97959c706969e26c3",
+      "hfs_path": "/private/etc/p105-recovery-build.json",
+      "mode": "0444",
+      "uid": 0,
+      "gid": 0,
+      "schema": 1,
+      "model": "iPad2,5",
+      "build": "13G36",
+      "root_device_expected": "/dev/md0",
+      "internal_volumes_expected_unmounted": true,
+      "ramdisk_bytes": 33554432,
+      "host_public_sha256_field": "host_key_public_sha256",
+      "base_host_public_sha256": "9aeaad99a945c43e3cf99559e862b83ddf2e452d5d9b5a596aef95c36b5ddac8",
+      "usb_serial": "9aeaad99a945c43e3cf99559e862b83ddf2e452d"
+    }
+  },
+  "ramdisk_patch_windows": [
+    {
+      "role": "native_host_private_key",
+      "hfs_path": "/private/etc/ssh/ssh_host_ed25519_key",
+      "offset": 12116032,
+      "bytes": 419,
+      "mode": "0600",
+      "uid": 0,
+      "gid": 0,
+      "base_sha256": "f728426fa31f6a5c8eb4b1b847260806c74a9f2afe5d5f8e2abcbea74db30891"
+    },
+    {
+      "role": "native_host_public_key",
+      "hfs_path": "/private/etc/ssh/ssh_host_ed25519_key.pub",
+      "offset": 12120128,
+      "bytes": 106,
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "base_sha256": "9aeaad99a945c43e3cf99559e862b83ddf2e452d5d9b5a596aef95c36b5ddac8"
+    },
+    {
+      "role": "client_authorized_key",
+      "hfs_path": "/private/var/root/.ssh/authorized_keys",
+      "offset": 12124224,
+      "bytes": 108,
+      "mode": "0600",
+      "uid": 0,
+      "gid": 0,
+      "base_sha256": "32657197eac9267aff15cc8202aca17319730b08eda5297aaeb68bcdea1ac9a6"
+    },
+    {
+      "role": "recovery_marker",
+      "hfs_path": "/private/etc/p105-recovery-build.json",
+      "offset": 24379456,
+      "bytes": 2472,
+      "mode": "0444",
+      "uid": 0,
+      "gid": 0,
+      "base_sha256": "19c49e2f6ad6d6adac31bfddc360a52522c87db686c1acb97959c706969e26c3"
+    }
+  ],
+  "distribution": {
+    "contains_apple_derived_bytes": false,
+    "contains_private_keys": false,
+    "local_sources_required": true
+  }
+}

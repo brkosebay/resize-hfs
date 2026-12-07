@@ -1,0 +1,87 @@
+{
+  "kind": "resize-hfs.native-recipe.v1",
+  "schema": 1,
+  "target": {
+    "board": "p105",
+    "hardware_model": "p105ap",
+    "product": "iPad2,5",
+    "ios_build": "13G36",
+    "capacity_bytes": 64000000000
+  },
+  "sources": {
+    "ios_kloader": {
+      "bytes": 52064,
+      "sha256": "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132",
+      "provenance_receipt_sha256": "2af43370bab4c858a9cb33eac3e5225fe533f5f35851e2e88cbcad00519fbf68",
+      "cache": "private-content-addressed"
+    },
+    "ibss_raw": {
+      "bytes": 77824,
+      "sha256": "e3003f7a7f42443e65aba517518941a13b0bf1a6a9f8a1af3a7570e1d4d03d21",
+      "provenance_receipt_sha256": "2af43370bab4c858a9cb33eac3e5225fe533f5f35851e2e88cbcad00519fbf68",
+      "cache": "private-content-addressed"
+    },
+    "ibec_raw": {
+      "bytes": 282624,
+      "sha256": "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9",
+      "provenance_receipt_sha256": "2af43370bab4c858a9cb33eac3e5225fe533f5f35851e2e88cbcad00519fbf68",
+      "cache": "private-content-addressed"
+    },
+    "base_ramdisk": {
+      "bytes": 33554524,
+      "sha256": "2d9be7ee2010ccb517e9fa1b71060091d7cb7ebfae3ec69b4f2d28bab77f44e9",
+      "provenance_receipt_sha256": "2af43370bab4c858a9cb33eac3e5225fe533f5f35851e2e88cbcad00519fbf68",
+      "cache": "private-content-addressed"
+    },
+    "devicetree_img3": {
+      "bytes": 79984,
+      "sha256": "28a95dec44e4307399b8dcd0064b154ed2a4adc89cea4d4034d830dcb99215f4",
+      "provenance_receipt_sha256": "2af43370bab4c858a9cb33eac3e5225fe533f5f35851e2e88cbcad00519fbf68",
+      "cache": "private-content-addressed"
+    },
+    "kernelcache_img3": {
+      "bytes": 10730204,
+      "sha256": "e9dd002ab8b74c97af619e6ceee608649823d9a62579a2ce4b4031abf2d8d6d2",
+      "provenance_receipt_sha256": "2af43370bab4c858a9cb33eac3e5225fe533f5f35851e2e88cbcad00519fbf68",
+      "cache": "private-content-addressed"
+    },
+    "recovery_marker": {
+      "bytes": 2472,
+      "sha256": "19c49e2f6ad6d6adac31bfddc360a52522c87db686c1acb97959c706969e26c3",
+      "provenance_receipt_sha256": "2af43370bab4c858a9cb33eac3e5225fe533f5f35851e2e88cbcad00519fbf68",
+      "cache": "private-content-addressed"
+    }
+  },
+  "keys": {
+    "client_public": {
+      "algorithm": "ssh-ed25519",
+      "bytes": 108,
+      "comment_prefix": "orchard-p105-client-",
+      "comment_hex_digits": 6
+    },
+    "native_host": {
+      "algorithm": "ssh-ed25519",
+      "private_format": "openssh",
+      "private_bytes": 419,
+      "public_bytes": 106,
+      "comment_prefix": "orchard-p105-host-",
+      "comment_hex_digits": 6
+    }
+  },
+  "materialization": {
+    "request_kind": "resize-hfs.native-materialize-request.v1",
+    "output_kind": "resize-hfs.native-materialization.v1",
+    "client_public_path_field": "client_public_key_path",
+    "native_host_private_path_field": "native_host_private_key_path",
+    "network": "forbidden"
+  },
+  "output": {
+    "root_mode": "0700",
+    "manifest_mode": "0600",
+    "ramdisk_mode": "0600",
+    "hfs_base_offset": 64
+  },
+  "support_files": [
+    "recipe/p105-13G36.provenance.json"
+  ]
+}

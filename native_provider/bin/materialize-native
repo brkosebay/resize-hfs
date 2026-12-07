@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+"""Materialize one transaction-private P105 native recovery provider."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+from typing import Dict, Optional, Tuple
+import uuid
+
+
+REQUEST_KIND = "resize-hfs.native-materialize-request.v1"
+OUTPUT_KIND = "resize-hfs.native-materialization.v1"
+BOOT_KIND = "resize-hfs.native-boot-payload.v1"
+RECIPE_KIND = "resize-hfs.native-recipe.v1"
+ROUTE = "p105-resize-native"
+SSH_KEYGEN = Path("/usr/bin/ssh-keygen")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+REVISION = re.compile(r"[0-9a-f]{40}")
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+RAMDISK_CONTAINER_BYTES = 33554524
+RAMDISK_HFS_OFFSET = 64
+RAMDISK_HFS_BYTES = 33554432
+RAMDISK_RAW_SHA256 = "a85545056ca332c2c4c25ff8dbae5c3d07babfe30c8a51543348d880404d2d87"
+BASE_HOST_PUBLIC_SHA256 = "9aeaad99a945c43e3cf99559e862b83ddf2e452d5d9b5a596aef95c36b5ddac8"
+SOURCE_PINS = {
+    "ios_kloader": (52064, "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132"),
+    "ibss_raw": (77824, "e3003f7a7f42443e65aba517518941a13b0bf1a6a9f8a1af3a7570e1d4d03d21"),
+    "ibec_raw": (282624, "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9"),
+    "base_ramdisk": (33554524, "2d9be7ee2010ccb517e9fa1b71060091d7cb7ebfae3ec69b4f2d28bab77f44e9"),
+    "devicetree_img3": (79984, "28a95dec44e4307399b8dcd0064b154ed2a4adc89cea4d4034d830dcb99215f4"),
+    "kernelcache_img3": (10730204, "e9dd002ab8b74c97af619e6ceee608649823d9a62579a2ce4b4031abf2d8d6d2"),
+    "recovery_marker": (2472, "19c49e2f6ad6d6adac31bfddc360a52522c87db686c1acb97959c706969e26c3"),
+}
+OUTPUT_MEMBERS = {
+    "etc/ssh/ssh_host_ed25519_key.pub": ("host_public", 0o644),
+    "inputs/kloader": ("ios_kloader", 0o755),
+    "inputs/iBSS.raw": ("ibss_raw", 0o644),
+    "inputs/iBEC.raw": ("ibec_raw", 0o644),
+    "inputs/ramdisk.dmg": ("ramdisk", 0o600),
+    "inputs/devicetree.img3": ("devicetree_img3", 0o644),
+    "inputs/kernelcache.img3": ("kernelcache_img3", 0o644),
+    "inputs/recovery-marker": ("recovery_marker", 0o644),
+}
+PATCHES = {
+    "native_host_private_key": (
+        "/private/etc/ssh/ssh_host_ed25519_key",
+        12116032,
+        419,
+        "f728426fa31f6a5c8eb4b1b847260806c74a9f2afe5d5f8e2abcbea74db30891",
+        0o600,
+    ),
+    "native_host_public_key": (
+        "/private/etc/ssh/ssh_host_ed25519_key.pub",
+        12120128,
+        106,
+        "9aeaad99a945c43e3cf99559e862b83ddf2e452d5d9b5a596aef95c36b5ddac8",
+        0o644,
+    ),
+    "client_authorized_key": (
+        "/private/var/root/.ssh/authorized_keys",
+        12124224,
+        108,
+        "32657197eac9267aff15cc8202aca17319730b08eda5297aaeb68bcdea1ac9a6",
+        0o600,
+    ),
+    "recovery_marker": (
+        "/private/etc/p105-recovery-build.json",
+        24379456,
+        2472,
+        "19c49e2f6ad6d6adac31bfddc360a52522c87db686c1acb97959c706969e26c3",
+        0o444,
+    ),
+}
+
+
+def canonical(value: object, newline: bool = True) -> bytes:
+    suffix = "\n" if newline else ""
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + suffix).encode()
+
+
+def sha256(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def full_sha256(value: object, name: str) -> str:
+    require(isinstance(value, str) and SHA256.fullmatch(value) is not None, f"invalid {name}")
+    return value
+
+
+def read_regular(
+    path: Path,
+    exact_bytes: Optional[int],
+    modes: Tuple[int, ...],
+    maximum: int = 96 << 20,
+) -> Tuple[bytes, os.stat_result]:
+    require(path.is_absolute(), f"input path is not absolute: {path}")
+    before = path.lstat()
+    require(
+        stat.S_ISREG(before.st_mode)
+        and before.st_nlink == 1
+        and before.st_uid == os.getuid()
+        and stat.S_IMODE(before.st_mode) in modes,
+        f"unsafe input file: {path}",
+    )
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        require(
+            stat.S_ISREG(info.st_mode)
+            and (info.st_dev, info.st_ino) == (before.st_dev, before.st_ino)
+            and info.st_nlink == 1
+            and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) in modes
+            and 0 < info.st_size <= maximum
+            and (exact_bytes is None or info.st_size == exact_bytes),
+            f"input file identity, mode, or size differs: {path}",
+        )
+        chunks = []
+        remaining = info.st_size
+        while remaining:
+            block = os.read(descriptor, min(remaining, 1 << 20))
+            require(bool(block), f"input file is truncated: {path}")
+            chunks.append(block)
+            remaining -= len(block)
+        require(not os.read(descriptor, 1), f"input file grew while reading: {path}")
+        return b"".join(chunks), info
+    finally:
+        os.close(descriptor)
+
+
+def load_json(path: Path, mode: int, maximum: int = 2 << 20) -> Tuple[dict, bytes]:
+    raw, _ = read_regular(path, None, (mode,), maximum)
+    try:
+        value = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid JSON: {path}") from error
+    require(isinstance(value, dict), f"JSON root is not an object: {path}")
+    return value, raw
+
+
+def take_u32(raw: bytes, offset: int) -> Tuple[int, int]:
+    require(offset + 4 <= len(raw), "truncated OpenSSH key")
+    return struct.unpack_from(">I", raw, offset)[0], offset + 4
+
+
+def take_string(raw: bytes, offset: int) -> Tuple[bytes, int]:
+    size, offset = take_u32(raw, offset)
+    require(offset + size <= len(raw), "truncated OpenSSH string")
+    return raw[offset : offset + size], offset + size
+
+
+def parse_public_blob(blob: bytes) -> bytes:
+    algorithm, offset = take_string(blob, 0)
+    public, offset = take_string(blob, offset)
+    require(
+        algorithm == b"ssh-ed25519"
+        and len(public) == 32
+        and len(blob) == 51
+        and offset == len(blob),
+        "invalid Ed25519 public blob",
+    )
+    return public
+
+
+def parse_public_line(raw: bytes, comment: str, size: int) -> bytes:
+    require(len(raw) == size and raw.endswith(b"\n") and raw.count(b"\n") == 1, "public-key line size differs")
+    fields = raw[:-1].split(b" ")
+    require(
+        len(fields) == 3
+        and fields[0] == b"ssh-ed25519"
+        and fields[2] == comment.encode(),
+        "public-key line fields differ",
+    )
+    try:
+        blob = base64.b64decode(fields[1], validate=True)
+    except binascii.Error as error:
+        raise ValueError("invalid public-key base64") from error
+    parse_public_blob(blob)
+    return blob
+
+
+def parse_private_key(raw: bytes, comment: str) -> bytes:
+    begin = b"-----BEGIN " + b"OPENSSH PRIVATE KEY-----"
+    end = b"-----END " + b"OPENSSH PRIVATE KEY-----"
+    lines = raw.splitlines()
+    require(
+        len(lines) >= 3
+        and lines[0] == begin
+        and lines[-1] == end
+        and raw.endswith(b"\n"),
+        "invalid OpenSSH private-key armor",
+    )
+    try:
+        decoded = base64.b64decode(b"".join(lines[1:-1]), validate=True)
+    except binascii.Error as error:
+        raise ValueError("invalid OpenSSH private-key base64") from error
+    magic = b"openssh-key-" + b"v1" + bytes([0])
+    require(decoded.startswith(magic), "invalid OpenSSH private-key magic")
+    offset = len(magic)
+    cipher, offset = take_string(decoded, offset)
+    kdf, offset = take_string(decoded, offset)
+    options, offset = take_string(decoded, offset)
+    count, offset = take_u32(decoded, offset)
+    outer_blob, offset = take_string(decoded, offset)
+    private, offset = take_string(decoded, offset)
+    require(
+        cipher == b"none"
+        and kdf == b"none"
+        and options == b""
+        and count == 1
+        and offset == len(decoded),
+        "encrypted or malformed OpenSSH private key",
+    )
+    outer_public = parse_public_blob(outer_blob)
+    check_one, inner = take_u32(private, 0)
+    check_two, inner = take_u32(private, inner)
+    algorithm, inner = take_string(private, inner)
+    inner_public, inner = take_string(private, inner)
+    secret, inner = take_string(private, inner)
+    seen_comment, inner = take_string(private, inner)
+    padding = private[inner:]
+    require(
+        check_one == check_two
+        and algorithm == b"ssh-ed25519"
+        and inner_public == outer_public
+        and len(secret) == 64
+        and secret[32:] == inner_public
+        and seen_comment == comment.encode()
+        and bool(padding)
+        and padding == bytes(range(1, len(padding) + 1)),
+        "OpenSSH private-key fields differ",
+    )
+    return outer_blob
+
+
+def public_line(blob: bytes, comment: str) -> bytes:
+    return b"ssh-ed25519 " + base64.b64encode(blob) + b" " + comment.encode() + b"\n"
+
+
+def verify_ssh_keygen(path: Path, blob: bytes) -> None:
+    completed = subprocess.run(
+        [str(SSH_KEYGEN), "-y", "-f", str(path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=15,
+        env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+        check=False,
+    )
+    require(completed.returncode == 0 and len(completed.stdout) <= 4096, "ssh-keygen rejected native host key")
+    fields = completed.stdout.strip().split()
+    require(len(fields) in {2, 3} and fields[0] == b"ssh-ed25519", "ssh-keygen output differs")
+    try:
+        observed = base64.b64decode(fields[1], validate=True)
+    except binascii.Error as error:
+        raise ValueError("ssh-keygen returned invalid base64") from error
+    require(observed == blob, "ssh-keygen public key differs")
+
+
+def validate_recipe(recipe: dict) -> None:
+    require(
+        set(recipe)
+        == {"kind", "schema", "target", "sources", "keys", "materialization", "output", "support_files"}
+        and recipe.get("kind") == RECIPE_KIND
+        and recipe.get("schema") == 1,
+        "recipe identity differs",
+    )
+    require(
+        recipe.get("target")
+        == {
+            "board": "p105",
+            "hardware_model": "p105ap",
+            "product": "iPad2,5",
+            "ios_build": "13G36",
+            "capacity_bytes": 64000000000,
+        },
+        "recipe target differs",
+    )
+    sources = recipe.get("sources")
+    require(isinstance(sources, dict) and set(sources) == set(SOURCE_PINS), "recipe source roles differ")
+    for role, (size, digest) in SOURCE_PINS.items():
+        pin = sources.get(role)
+        require(
+            isinstance(pin, dict)
+            and set(pin) == {"bytes", "sha256", "provenance_receipt_sha256", "cache"}
+            and pin.get("bytes") == size
+            and pin.get("sha256") == digest
+            and pin.get("cache") == "private-content-addressed",
+            f"recipe source pin differs: {role}",
+        )
+        full_sha256(pin.get("provenance_receipt_sha256"), f"{role} provenance receipt")
+    require(
+        recipe.get("keys")
+        == {
+            "client_public": {
+                "algorithm": "ssh-ed25519",
+                "bytes": 108,
+                "comment_prefix": "orchard-p105-client-",
+                "comment_hex_digits": 6,
+            },
+            "native_host": {
+                "algorithm": "ssh-ed25519",
+                "private_format": "openssh",
+                "private_bytes": 419,
+                "public_bytes": 106,
+                "comment_prefix": "orchard-p105-host-",
+                "comment_hex_digits": 6,
+            },
+        },
+        "recipe key contract differs",
+    )
+    require(
+        recipe.get("materialization")
+        == {
+            "request_kind": REQUEST_KIND,
+            "output_kind": OUTPUT_KIND,
+            "client_public_path_field": "client_public_key_path",
+            "native_host_private_path_field": "native_host_private_key_path",
+            "network": "forbidden",
+        }
+        and recipe.get("output")
+        == {
+            "root_mode": "0700",
+            "manifest_mode": "0600",
+            "ramdisk_mode": "0600",
+            "hfs_base_offset": 64,
+        },
+        "recipe materialization contract differs",
+    )
+    support = recipe.get("support_files")
+    require(
+        isinstance(support, list)
+        and len(support) == len(set(support))
+        and all(isinstance(path, str) and path.startswith("recipe/") for path in support),
+        "recipe support-file list differs",
+    )
+
+
+def run_suffix(run_id: object) -> str:
+    require(isinstance(run_id, str), "run ID is not text")
+    try:
+        parsed = uuid.UUID(run_id)
+    except ValueError as error:
+        raise ValueError("run ID is not a UUID") from error
+    require(str(parsed) == run_id, "run ID is not a canonical lowercase UUID")
+    return parsed.hex[:6]
+
+
+def validate_request(request: dict, raw: bytes, recipe_raw: bytes) -> None:
+    require(
+        set(request)
+        == {
+            "kind",
+            "schema",
+            "run_id",
+            "provider",
+            "client_public_key_path",
+            "native_host_private_key_path",
+            "target",
+            "sources",
+            "keys",
+        }
+        and request.get("kind") == REQUEST_KIND
+        and request.get("schema") == 1,
+        "request identity differs",
+    )
+    require(
+        json.dumps(request, separators=(",", ":"), ensure_ascii=False).encode() == raw,
+        "request is not compact canonical JSON",
+    )
+    suffix = run_suffix(request.get("run_id"))
+    provider = request.get("provider")
+    require(
+        isinstance(provider, dict)
+        and set(provider)
+        == {
+            "repository",
+            "revision",
+            "index_sha256",
+            "archive_sha256",
+            "manifest_sha256",
+            "recipe_sha256",
+        }
+        and REPOSITORY.fullmatch(str(provider.get("repository", ""))) is not None
+        and REVISION.fullmatch(str(provider.get("revision", ""))) is not None
+        and provider.get("recipe_sha256") == sha256(recipe_raw),
+        "request provider identity differs",
+    )
+    for field in ("index_sha256", "archive_sha256", "manifest_sha256", "recipe_sha256"):
+        full_sha256(provider.get(field), f"provider {field}")
+    target = request.get("target")
+    require(
+        isinstance(target, dict)
+        and set(target)
+        == {"board", "hardware_model", "product", "ios_build", "capacity_bytes", "ecid"}
+        and {key: target[key] for key in target if key != "ecid"}
+        == {
+            "board": "p105",
+            "hardware_model": "p105ap",
+            "product": "iPad2,5",
+            "ios_build": "13G36",
+            "capacity_bytes": 64000000000,
+        }
+        and type(target.get("ecid")) is int
+        and 0 < target["ecid"] < (1 << 64),
+        "request target differs",
+    )
+    sources = request.get("sources")
+    require(isinstance(sources, dict) and set(sources) == set(SOURCE_PINS), "request source roles differ")
+    for role, (size, digest) in SOURCE_PINS.items():
+        source = sources.get(role)
+        require(
+            isinstance(source, dict)
+            and set(source) == {"path", "bytes", "sha256"}
+            and isinstance(source.get("path"), str)
+            and Path(source["path"]).is_absolute()
+            and source.get("bytes") == size
+            and source.get("sha256") == digest,
+            f"request source differs: {role}",
+        )
+    keys = request.get("keys")
+    require(isinstance(keys, dict) and set(keys) == {"client_public", "native_host_private"}, "request key roles differ")
+    client = keys.get("client_public")
+    host = keys.get("native_host_private")
+    require(
+        isinstance(client, dict)
+        and set(client) == {"sha256", "blob_sha256", "comment", "bytes"}
+        and client.get("comment") == f"orchard-p105-client-{suffix}"
+        and client.get("bytes") == 108,
+        "request client key contract differs",
+    )
+    full_sha256(client.get("sha256"), "client public line sha256")
+    full_sha256(client.get("blob_sha256"), "client public blob sha256")
+    require(
+        isinstance(host, dict)
+        and set(host)
+        == {
+            "public_sha256",
+            "public_blob_sha256",
+            "public_comment",
+            "private_bytes",
+            "public_bytes",
+        }
+        and host.get("public_comment") == f"orchard-p105-host-{suffix}"
+        and host.get("private_bytes") == 419
+        and host.get("public_bytes") == 106,
+        "request host key contract differs",
+    )
+    full_sha256(host.get("public_sha256"), "host public line sha256")
+    full_sha256(host.get("public_blob_sha256"), "host public blob sha256")
+    for field in ("client_public_key_path", "native_host_private_key_path"):
+        require(
+            isinstance(request.get(field), str) and Path(request[field]).is_absolute(),
+            f"request {field} is not absolute",
+        )
+
+
+def marker_bytes(base: bytes, host_public_sha256: str) -> bytes:
+    try:
+        marker = json.loads(base)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("qualified recovery marker is not JSON") from error
+    require(
+        isinstance(marker, dict)
+        and marker.get("schema") == 1
+        and marker.get("model") == "iPad2,5"
+        and marker.get("build") == "13G36"
+        and marker.get("root_device_expected") == "/dev/md0"
+        and marker.get("internal_volumes_expected_unmounted") is True
+        and marker.get("ramdisk_bytes") == 33554432
+        and marker.get("host_key_public_sha256") == BASE_HOST_PUBLIC_SHA256,
+        "qualified recovery marker fields differ",
+    )
+    old = marker["host_key_public_sha256"].encode()
+    require(base.count(old) == 1, "recovery marker host-key field is ambiguous")
+    updated = base.replace(old, host_public_sha256.encode(), 1)
+    require(len(updated) == len(base), "recovery marker length changed")
+    return updated
+
+
+def patch_ramdisk(
+    base: bytes,
+    recovery_marker: bytes,
+    host_private: bytes,
+    host_public: bytes,
+    client_public: bytes,
+) -> Tuple[bytes, bytes, list]:
+    require(
+        len(base) == RAMDISK_CONTAINER_BYTES
+        and base[:4] == b"3gmI"
+        and sha256(base) == SOURCE_PINS["base_ramdisk"][1],
+        "qualified RAM disk container differs",
+    )
+    raw = base[RAMDISK_HFS_OFFSET : RAMDISK_HFS_OFFSET + RAMDISK_HFS_BYTES]
+    require(
+        sha256(raw) == RAMDISK_RAW_SHA256
+        and raw[1024:1536] == raw[-1024:-512]
+        and raw[1024:1028] == b"H+\x00\x04"
+        and struct.unpack_from(">I", raw, 1024 + 40)[0] == 4096
+        and struct.unpack_from(">I", raw, 1024 + 44)[0] == 8192,
+        "qualified HFS geometry differs",
+    )
+    marker = marker_bytes(recovery_marker, sha256(host_public))
+    replacements = {
+        "native_host_private_key": host_private,
+        "native_host_public_key": host_public,
+        "client_authorized_key": client_public,
+        "recovery_marker": marker,
+    }
+    output = bytearray(base)
+    ranges = []
+    previous_end = 0
+    for role, (path, offset, size, before_sha256, _mode) in sorted(
+        PATCHES.items(), key=lambda item: item[1][1]
+    ):
+        before = base[offset : offset + size]
+        after = replacements[role]
+        require(
+            offset >= RAMDISK_HFS_OFFSET
+            and offset + size <= RAMDISK_HFS_OFFSET + RAMDISK_HFS_BYTES
+            and offset >= previous_end
+            and len(after) == size
+            and sha256(before) == before_sha256
+            and base.count(before) == 1,
+            f"qualified RAM disk patch window differs: {role}",
+        )
+        if role == "recovery_marker":
+            require(before == recovery_marker, "recovery marker source differs from RAM disk")
+        output[offset : offset + size] = after
+        receipt = {
+            "role": role,
+            "offset": offset,
+            "bytes": size,
+            "before_sha256": before_sha256,
+        }
+        if role != "native_host_private_key":
+            receipt["after_sha256"] = sha256(after)
+        ranges.append(receipt)
+        previous_end = offset + size
+    materialized = bytes(output)
+    for role, (_path, offset, size, _before_sha256, _mode) in PATCHES.items():
+        require(
+            materialized[offset : offset + size] == replacements[role],
+            f"RAM disk patch bytes differ: {role}",
+        )
+    for before_start, after_end in zip(
+        [0] + [values[1] + values[2] for values in sorted(PATCHES.values(), key=lambda value: value[1])],
+        [values[1] for values in sorted(PATCHES.values(), key=lambda value: value[1])] + [len(base)],
+    ):
+        require(
+            base[before_start:after_end] == materialized[before_start:after_end],
+            "RAM disk changed outside approved windows",
+        )
+    require(
+        materialized[RAMDISK_HFS_OFFSET + 1024 : RAMDISK_HFS_OFFSET + 1536]
+        == raw[1024:1536]
+        and materialized[
+            RAMDISK_HFS_OFFSET + RAMDISK_HFS_BYTES - 1024 :
+            RAMDISK_HFS_OFFSET + RAMDISK_HFS_BYTES - 512
+        ]
+        == raw[-1024:-512],
+        "HFS headers changed",
+    )
+    return materialized, marker, ranges
+
+
+def write_file(path: Path, raw: bytes, mode: int) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(
+        path,
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+        mode,
+    )
+    try:
+        os.fchmod(descriptor, mode)
+        offset = 0
+        while offset < len(raw):
+            written = os.write(descriptor, raw[offset:])
+            require(written > 0, f"output write made no progress: {path}")
+            offset += written
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def file_receipt(path: str, raw: bytes, mode: int) -> dict:
+    return {
+        "path": path,
+        "bytes": len(raw),
+        "mode": format(mode, "04o"),
+        "sha256": sha256(raw),
+    }
+
+
+def boot_payload_sha256(request: dict, files: Dict[str, dict]) -> str:
+    role_paths = {
+        "devicetree_img3": "inputs/devicetree.img3",
+        "ibec_raw": "inputs/iBEC.raw",
+        "ibss_raw": "inputs/iBSS.raw",
+        "ios_kloader": "inputs/kloader",
+        "kernelcache_img3": "inputs/kernelcache.img3",
+        "ramdisk": "inputs/ramdisk.dmg",
+        "recovery_marker": "inputs/recovery-marker",
+    }
+    members = {}
+    for role, path in role_paths.items():
+        receipt = files[path]
+        members[role] = {
+            "path": path,
+            "bytes": receipt["bytes"],
+            "mode": int(receipt["mode"], 8),
+            "sha256": receipt["sha256"],
+        }
+    provider = request["provider"]
+    value = {
+        "kind": BOOT_KIND,
+        "schema": 1,
+        "route": {"name": ROUTE, "protocol": 1},
+        "provider": {
+            "archive_sha256": provider["archive_sha256"],
+            "manifest_sha256": provider["manifest_sha256"],
+            "repository": provider["repository"],
+            "revision": provider["revision"],
+        },
+        "target": {
+            "board": request["target"]["board"],
+            "hardware_model": request["target"]["hardware_model"],
+            "product": request["target"]["product"],
+            "ios_build": request["target"]["ios_build"],
+            "ecid": format(request["target"]["ecid"], "#x"),
+            "capacity_bytes": request["target"]["capacity_bytes"],
+        },
+        "client_public_key_sha256": request["keys"]["client_public"]["sha256"],
+        "host_public_key_sha256": request["keys"]["native_host_private"]["public_sha256"],
+        "members": members,
+    }
+    return sha256(canonical(value, newline=False))
+
+
+def materialize(recipe_path: Path, request_path: Path, output: Path) -> None:
+    require(recipe_path.is_absolute() and request_path.is_absolute() and output.is_absolute(), "all paths must be absolute")
+    recipe, recipe_raw = load_json(recipe_path, 0o644)
+    validate_recipe(recipe)
+    request, request_raw = load_json(request_path, 0o600)
+    validate_request(request, request_raw, recipe_raw)
+    suffix = run_suffix(request["run_id"])
+    source_raw = {}
+    for role, (size, digest) in SOURCE_PINS.items():
+        path = Path(request["sources"][role]["path"])
+        raw, _ = read_regular(path, size, (0o600,), max(size, 1 << 20))
+        require(sha256(raw) == digest, f"qualified source digest differs: {role}")
+        source_raw[role] = raw
+    client_path = Path(request["client_public_key_path"])
+    client_public, _ = read_regular(client_path, 108, (0o600, 0o644), 1 << 20)
+    client_comment = f"orchard-p105-client-{suffix}"
+    client_blob = parse_public_line(client_public, client_comment, 108)
+    client_contract = request["keys"]["client_public"]
+    require(
+        sha256(client_public) == client_contract["sha256"]
+        and sha256(client_blob) == client_contract["blob_sha256"],
+        "client public key differs from request",
+    )
+    host_path = Path(request["native_host_private_key_path"])
+    host_private, _ = read_regular(host_path, 419, (0o600,), 1 << 20)
+    host_comment = f"orchard-p105-host-{suffix}"
+    host_blob = parse_private_key(host_private, host_comment)
+    verify_ssh_keygen(host_path, host_blob)
+    host_public = public_line(host_blob, host_comment)
+    host_contract = request["keys"]["native_host_private"]
+    require(
+        len(host_public) == 106
+        and sha256(host_public) == host_contract["public_sha256"]
+        and sha256(host_blob) == host_contract["public_blob_sha256"],
+        "native host public key differs from request",
+    )
+    ramdisk, recovery_marker, changed_ranges = patch_ramdisk(
+        source_raw["base_ramdisk"],
+        source_raw["recovery_marker"],
+        host_private,
+        host_public,
+        client_public,
+    )
+    material = {
+        "host_public": host_public,
+        "ios_kloader": source_raw["ios_kloader"],
+        "ibss_raw": source_raw["ibss_raw"],
+        "ibec_raw": source_raw["ibec_raw"],
+        "ramdisk": ramdisk,
+        "devicetree_img3": source_raw["devicetree_img3"],
+        "kernelcache_img3": source_raw["kernelcache_img3"],
+        "recovery_marker": recovery_marker,
+    }
+    output_files = []
+    files_by_path = {}
+    for path in sorted(OUTPUT_MEMBERS):
+        role, mode = OUTPUT_MEMBERS[path]
+        receipt = file_receipt(path, material[role], mode)
+        output_files.append(receipt)
+        files_by_path[path] = receipt
+    provider = request["provider"]
+    sources = {
+        role: {"bytes": size, "sha256": digest}
+        for role, (size, digest) in SOURCE_PINS.items()
+    }
+    manifest = {
+        "kind": OUTPUT_KIND,
+        "schema": 1,
+        "provider": {
+            "repository": provider["repository"],
+            "revision": provider["revision"],
+            "index_sha256": provider["index_sha256"],
+            "archive_sha256": provider["archive_sha256"],
+            "manifest_sha256": provider["manifest_sha256"],
+        },
+        "request_sha256": sha256(request_raw),
+        "route": {"name": ROUTE, "protocol": 1},
+        "target": request["target"],
+        "keys": {
+            "client_public": {
+                "algorithm": "ssh-ed25519",
+                "sha256": client_contract["sha256"],
+                "blob_sha256": client_contract["blob_sha256"],
+                "comment": client_comment,
+                "destination": "/private/var/root/.ssh/authorized_keys",
+                "uid": 0,
+                "gid": 0,
+                "mode": "0600",
+                "bytes": 108,
+            },
+            "host_public": {
+                "algorithm": "ssh-ed25519",
+                "sha256": host_contract["public_sha256"],
+                "blob_sha256": host_contract["public_blob_sha256"],
+                "member": "etc/ssh/ssh_host_ed25519_key.pub",
+                "bytes": 106,
+            },
+            "host_private": {
+                "placement": "ramdisk-only",
+                "path": "/private/etc/ssh/ssh_host_ed25519_key",
+                "bytes": 419,
+                "exported": False,
+            },
+        },
+        "ramdisk": {
+            "member": "inputs/ramdisk.dmg",
+            "format": "img3-hfs-plus",
+            "base_source": "base_ramdisk",
+            "hfs_base_offset": RAMDISK_HFS_OFFSET,
+            "hfs_bytes": RAMDISK_HFS_BYTES,
+            "changed_ranges": changed_ranges,
+        },
+        "sources": sources,
+        "files": output_files,
+        "boot_payload_sha256": boot_payload_sha256(request, files_by_path),
+    }
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(not output.exists() and not output.is_symlink(), "materialization output already exists")
+    stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.partial-", dir=output.parent))
+    os.chmod(stage, 0o700)
+    identity = stage.lstat()
+    published = False
+    try:
+        for path in sorted(OUTPUT_MEMBERS):
+            role, mode = OUTPUT_MEMBERS[path]
+            write_file(stage / path, material[role], mode)
+        write_file(stage / "MANIFEST.json", canonical(manifest), 0o600)
+        for directory, _, _ in os.walk(stage, topdown=False):
+            os.chmod(directory, 0o700)
+            descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        require(
+            not output.exists() and not output.is_symlink(),
+            "materialization output appeared before publication",
+        )
+        os.rename(stage, output)
+        published = True
+        descriptor = os.open(output.parent, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except BaseException:
+        cleanup = output if published else stage
+        if cleanup.exists() and not cleanup.is_symlink():
+            current = cleanup.lstat()
+            if (
+                stat.S_ISDIR(current.st_mode)
+                and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino)
+            ):
+                shutil.rmtree(cleanup)
+        raise
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--recipe", required=True, type=Path)
+    result.add_argument("--request", required=True, type=Path)
+    result.add_argument("--output", required=True, type=Path)
+    return result
+
+
+def main() -> int:
+    arguments = parser().parse_args()
+    try:
+        materialize(arguments.recipe, arguments.request, arguments.output)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        message = str(error).replace("\n", " ")[:4096]
+        print(f"native provider materialization failed: {message}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
