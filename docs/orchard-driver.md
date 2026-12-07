@@ -251,7 +251,8 @@ release host during packaging. Every tracked bundle input and checker source
 comes from the recorded Git tree rather than a mutable working-tree path. A
 clean-tree and unchanged-HEAD check runs after collection. The generated iOS
 package has its own bound digest and payload checks. The iOS payload gate
-requires the unit-bound `session start-bound` and `identity-bound` commands.
+requires the unit-bound `session start-bound`, `identity-bound`, and
+`recovery-ticket-bound` commands.
 Its Debian ar has exactly `debian-binary`, `control.tar.gz`, and `data.tar.gz`.
 Both compressed ustar payloads have fixed path inventories, canonical names,
 regular-file or directory types, exact modes, bounded sizes, root ownership,
@@ -260,7 +261,7 @@ traversal components stop packaging.
 
 The archive carries `MANIFEST.json`, protocol 1's Python import closure, the
 ARM iOS package, both hardware-qualified inspection CLIs, the Linux table
-worker, the boot storage fence, and this document. The manifest binds every
+worker, and this document. The manifest binds every
 runtime file by relative path, byte count, mode, and SHA-256. It also records
 the canonical host platform key, P105 identity and capacity profile, iOS worker
 digest, Python 3.9 minimum, and qualified artifact digests. Host keys use
@@ -277,9 +278,12 @@ The packager writes `<archive>.attestation.json` beside the archive. This
 timestamp-free record binds the source Git revision, manifest SHA-256, and the
 SHA-256 of the exact gzip archive. The manifest and launcher provide integrity.
 Publisher authenticity comes from a signature or build provenance statement
-over the external attestation input. The manifest also pins driver revision
-`65128d43e85e622dda94ee95b85d7f1250dfd1e4` as this release topic's reviewed
-runtime base.
+over the external attestation input. The manifest pins the four reviewed
+driver topics. R1.1 is `c108c09b23263d1373bb2bd8b7299944db24f757`, R1.2 is
+`bd54c568d979c082c2fe829cd7cf8515118fb901`, R1.3 is
+`c11b0999b4cdcc367cd4db099d9d540514059a09`, and R1.4 is
+`c8d06ba5cddc7142844f50b5e556264c3f90e56b`. The R1.4 revision is the
+manifest's reviewed driver revision.
 
 Orchard Tools resolves published archives through
 `resize-hfs.orchard-driver-index.v1`, schema 1. Its `drivers` object maps the
@@ -287,6 +291,11 @@ manifest's host platform to `url`, `bytes`, and lowercase SHA-256 fields. The
 controlled directory writes exactly one such entry. A publisher replaces the
 local qualification URL with its authenticated HTTPS release URL during a
 later release step.
+
+The native recovery recipe remains a separate
+`resize-hfs.native-provider-recipe-bundle.v1` release. Its index belongs to
+Orchard board policy. The driver archive and its manifest contain no native
+provider URL, firmware, materialized RAM disk, or transaction key.
 
 Credentials, firmware, device captures and operation receipts are outside the
 artifact. Orchard supplies its private caller records directory and ephemeral
@@ -301,7 +310,7 @@ outside the verified bundle tree.
 
 The manifest requires the external capability
 `orchard.recovery-identity.v1`. Orchard revision
-`6e2d551c309a65088da657dfd4afa150672cff07` is the qualified provider. Its
+`e34252259221c1cb423a72059c8597971bf7b2fa` is the qualified provider. Its
 recovery runs the identity publisher before binding the USB gadget. The bundle
 consumes the resulting capability. Orchard owns publication.
 
@@ -313,7 +322,9 @@ creates a root-owned, mode-0600 `/run/orchard/identity.json` with exactly
 unsigned 64-bit integer bound to the selected DFU unit, and the canonical UUID
 names the current kernel boot. Invalid protected input prevents USB exposure.
 
-The recovery integrator installs the manifest-bound
-`recovery/p105_storage_fence.sh` and invokes it before exposing the recovery
-transport. The script fences every settled P105 internal block node and writes
-`/run/p105-storage-fence`. The bundled Linux worker requires that marker.
+The same Orchard revision supplies `runtime/recovery/storage-fence` at
+`/install/storage-fence`. The driver pins its SHA-256 as
+`8def6de97efdd687479b974ebe7998c6697a565d1de083cf21c3ae23a076f9a7`.
+Orchard runs the protected asset before exposing recovery transport, then
+publishes the exact `ready\n` marker at `/run/orchard/storage-ready`. The
+bundle consumes both external capabilities and carries neither file.

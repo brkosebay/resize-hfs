@@ -49,7 +49,7 @@ platform. The revision directory contains the archive, its external
 attestation input, a byte-identical manifest copy, the one-host index, and
 `SHA256SUMS`. The archive contains the Python import closure, the iOS package and qualified
 inspection tools, the host layout checker, the Linux recovery worker and its
-storage fence, protocol documentation, and a per-file SHA-256 manifest. Its
+protocol documentation, and a per-file SHA-256 manifest. Its
 entry point is `resize-hfs-driver/driver/resize-hfs`. The launcher checks the
 whole extracted tree under isolated `/usr/bin/python3` before importing a
 bundled module. Its `/bin/sh` wrapper and verifier resolve only paths inside the
@@ -60,12 +60,14 @@ publisher signature or build-system attestation over that file supplies
 authenticity; the archive's own hashes supply integrity.
 
 The manifest requires `orchard.recovery-identity.v1`. Orchard revision
-`6e2d551c309a65088da657dfd4afa150672cff07` qualifies this capability. Its
+`e34252259221c1cb423a72059c8597971bf7b2fa` qualifies this capability. Its
 recovery publishes the protected P105 identity record before binding the USB
 gadget. The record binds the one-boot `/install/ecid` selected by Orchard Tools
 in DFU to profile `p105ap` and the current kernel boot ID. The bundle consumes
-that external record. The recovery integrator also runs the manifest-bound
-`p105_storage_fence.sh` before exposing its transport.
+that external record. The same Orchard revision deploys and runs its
+manifest-bound storage fence before exposing transport, then publishes
+`/run/orchard/storage-ready`. The driver bundle consumes the fence and marker
+as external capabilities.
 
 The November 2026 handover records the last verified iPad layout, the tested
 ARMv7 reader and how to resume after restoring the device. [P105 handover](docs/p105-handover.md)

@@ -92,7 +92,7 @@ def valid_data_files():
     for name, mode in DATA_FILE_MODES.items():
         content = ("fixture:" + name).encode()
         if name == "usr/libexec/resize-hfs-cli":
-            content = b"test-ios-worker start-bound identity-bound\n"
+            content = b"test-ios-worker start-bound identity-bound recovery-ticket-bound\n"
         result.append((name, content, mode))
     return result
 
@@ -187,7 +187,7 @@ class OrchardBundle(unittest.TestCase):
         self.assertEqual(attestation["source_revision"], self.revision)
         self.assertEqual(document["source"]["revision"], self.revision)
         self.assertEqual(document["source"]["driver_revision"],
-                         "65128d43e85e622dda94ee95b85d7f1250dfd1e4")
+                         "c8d06ba5cddc7142844f50b5e556264c3f90e56b")
         self.assertEqual(stat.S_IMODE(self.first.stat().st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o644)
 
@@ -286,6 +286,20 @@ class OrchardBundle(unittest.TestCase):
             fake_ios_package(control_files=control), "bad-control-extra")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"unexpected control path", result.stderr)
+
+    def test_debian_worker_requires_the_bound_recovery_ticket_command(self):
+        files = [
+            (name, b"test-ios-worker start-bound identity-bound\n", mode)
+            if name == "usr/libexec/resize-hfs-cli" else (name, content, mode)
+            for name, content, mode in valid_data_files()
+        ]
+        result, release_root = self.package_result(
+            fake_ios_package(data_files=files), "missing-recovery-ticket-bound")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"worker lacks its unit-bound commands", result.stderr)
+        parent = release_root / "orchard-driver"
+        self.assertFalse(parent.exists() and any(
+            path.name != ".orchard-driver-release.lock" for path in parent.iterdir()))
 
     def test_packager_ignores_ambient_git_repository_and_object_environment(self):
         environment = dict(os.environ)
@@ -389,11 +403,19 @@ class OrchardBundle(unittest.TestCase):
         self.assertIn("host/recovery_export.py", entries)
         self.assertNotIn("recovery/p105_identity.py", entries)
         self.assertNotIn("recovery/p105_recovery_start.sh", entries)
+        self.assertNotIn("recovery/p105_storage_fence.sh", entries)
+        self.assertFalse(any(name.startswith("native_provider/") for name in entries))
+        self.assertEqual(manifest["requirements"]["driver_topics"], {
+            "R1.1": "c108c09b23263d1373bb2bd8b7299944db24f757",
+            "R1.2": "bd54c568d979c082c2fe829cd7cf8515118fb901",
+            "R1.3": "c11b0999b4cdcc367cd4db099d9d540514059a09",
+            "R1.4": "c8d06ba5cddc7142844f50b5e556264c3f90e56b",
+        })
         self.assertEqual(manifest["requirements"]["recovery_identity"], {
             "kind": "orchard.recovery-identity.v1",
             "provider": {
                 "repository": "OrchardLinux/orchard",
-                "qualified_revision": "6e2d551c309a65088da657dfd4afa150672cff07",
+                "qualified_revision": "e34252259221c1cb423a72059c8597971bf7b2fa",
             },
             "record": "/run/orchard/identity.json",
             "exact_keys": ["profile", "ecid", "boot_id"],
@@ -415,10 +437,28 @@ class OrchardBundle(unittest.TestCase):
             "bundle_role": "consumer",
         })
         self.assertEqual(manifest["requirements"]["recovery_storage_fence"], {
-            "kind": "resize-hfs.p105-storage-fence.v1",
-            "asset": "recovery/p105_storage_fence.sh",
-            "marker": "/run/p105-storage-fence",
+            "kind": "orchard.recovery-storage-fence.v1",
+            "provider": {
+                "repository": "OrchardLinux/orchard",
+                "qualified_revision": "e34252259221c1cb423a72059c8597971bf7b2fa",
+            },
+            "source_path": "runtime/recovery/storage-fence",
+            "deployed_path": "/install/storage-fence",
+            "sha256": "8def6de97efdd687479b974ebe7998c6697a565d1de083cf21c3ae23a076f9a7",
+            "owner_uid": 0,
+            "mode": "0755",
+            "link_count": 1,
+            "maximum_bytes": 65_536,
+            "marker": {
+                "path": "/run/orchard/storage-ready",
+                "sha256": "ed1a545bb85e55816bbf9566b028b2a0bc456b88f49f6f266c0401048824194b",
+                "bytes": 6,
+                "owner_uid": 0,
+                "mode": "0644",
+                "link_count": 1,
+            },
             "publication": "before-recovery-transport",
+            "bundle_role": "consumer",
         })
         for name, entry in entries.items():
             path = root / name
@@ -427,6 +467,11 @@ class OrchardBundle(unittest.TestCase):
             self.assertEqual(path.stat().st_size, entry["bytes"])
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), entry["sha256"])
             self.assertNotIn(os.fsencode(str(ROOT)), path.read_bytes())
+            for marker in (
+                    b"-----BEGIN OPENSSH PRIVATE KEY-----", b"-----BEGIN PRIVATE KEY-----",
+                    b"-----BEGIN RSA PRIVATE KEY-----", b"-----BEGIN EC PRIVATE KEY-----",
+                    b"openssh-key-v1\0"):
+                self.assertNotIn(marker, path.read_bytes())
 
     def test_extracted_driver_runs_from_an_unrelated_directory(self):
         root = self.extract("run")

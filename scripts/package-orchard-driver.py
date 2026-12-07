@@ -26,7 +26,23 @@ PREFIX = "resize-hfs-driver"
 IOS_PACKAGE = ROOT / ".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb"
 IOS_PACKAGE_MAX_BYTES = 32 << 20
 IOS_TAR_MAX_BYTES = 64 << 20
-DRIVER_REVISION = "65128d43e85e622dda94ee95b85d7f1250dfd1e4"
+DRIVER_REVISION = "c8d06ba5cddc7142844f50b5e556264c3f90e56b"
+DRIVER_TOPICS = {
+    "R1.1": "c108c09b23263d1373bb2bd8b7299944db24f757",
+    "R1.2": "bd54c568d979c082c2fe829cd7cf8515118fb901",
+    "R1.3": "c11b0999b4cdcc367cd4db099d9d540514059a09",
+    "R1.4": DRIVER_REVISION,
+}
+ORCHARD_RECOVERY_REVISION = "e34252259221c1cb423a72059c8597971bf7b2fa"
+ORCHARD_STORAGE_FENCE_SHA256 = "8def6de97efdd687479b974ebe7998c6697a565d1de083cf21c3ae23a076f9a7"
+ORCHARD_STORAGE_READY_SHA256 = "ed1a545bb85e55816bbf9566b028b2a0bc456b88f49f6f266c0401048824194b"
+FORBIDDEN_PRIVATE_MARKERS = (
+    b"-----BEGIN OPENSSH PRIVATE KEY-----",
+    b"-----BEGIN PRIVATE KEY-----",
+    b"-----BEGIN RSA PRIVATE KEY-----",
+    b"-----BEGIN EC PRIVATE KEY-----",
+    b"openssh-key-v1\0",
+)
 QUALIFIED = {
     "device/ios9/qualified/resize-hfs": "94c2dd8328049ad229154756e867cfb0548b6237025d8340a409656111b8468e",
     "device/ios9/qualified/resize-hfs-device": "f32d4d7f8bd998d88c38106c864976ac847d1437c2efd28af915a77e85bfee9a",
@@ -44,7 +60,6 @@ SOURCES = {
     "device/ios9/qualified/resize-hfs": ("device/ios9/qualified/resize-hfs", 0o755),
     "device/ios9/qualified/resize-hfs-device": ("device/ios9/qualified/resize-hfs-device", 0o755),
     "recovery/linux_media.py": ("recovery/linux_media.py", 0o644),
-    "recovery/p105_storage_fence.sh": ("recovery/p105_storage_fence.sh", 0o755),
     "docs/orchard-driver.md": ("docs/orchard-driver.md", 0o644),
     "LICENSE": ("LICENSE", 0o644),
     "NOTICE": ("NOTICE", 0o644),
@@ -336,7 +351,8 @@ def inspect_ios_package(data):
         raise ValueError("The iOS package identity is not Resize HFS for ARM.")
     payload = inspect_tar(members["data.tar.gz"], "data", DATA_INVENTORY)
     worker_data = payload["usr/libexec/resize-hfs-cli"]
-    if b"start-bound" not in worker_data or b"identity-bound" not in worker_data:
+    if (b"start-bound" not in worker_data or b"identity-bound" not in worker_data or
+            b"recovery-ticket-bound" not in worker_data):
         raise ValueError("The iOS package worker lacks its unit-bound commands.")
     return sha(worker_data), metadata["Version"]
 
@@ -387,6 +403,32 @@ def reject_source_paths(files):
             raise ValueError(f"Release input embeds the source checkout path: {name}")
 
 
+def reject_private_material(files):
+    for name, (data, _) in files.items():
+        if any(marker in data for marker in FORBIDDEN_PRIVATE_MARKERS):
+            raise ValueError(f"Release input contains private key material: {name}")
+
+
+def assigned_digest(data, name, digits):
+    expression = re.compile(
+        rb"^" + re.escape(name.encode()) + rb' = "([0-9a-f]{' + str(digits).encode() + rb'})"$',
+        re.MULTILINE,
+    )
+    matches = expression.findall(data)
+    if len(matches) != 1:
+        raise ValueError(f"Release runtime lacks one exact {name} assignment.")
+    return matches[0].decode()
+
+
+def verify_runtime_contract(files):
+    for path in ("host/recovery.py", "recovery/linux_media.py"):
+        data = files[path][0]
+        if assigned_digest(data, "ORCHARD_RECOVERY_REVISION", 40) != ORCHARD_RECOVERY_REVISION:
+            raise ValueError(f"Release runtime and manifest disagree on Orchard revision: {path}")
+        if assigned_digest(data, "STORAGE_FENCE_SHA256", 64) != ORCHARD_STORAGE_FENCE_SHA256:
+            raise ValueError(f"Release runtime and manifest disagree on the storage fence: {path}")
+
+
 def manifest(files, ios_package, ios_worker, ios_version, revision):
     entries = [file_entry(path, data, mode) for path, (data, mode) in sorted(files.items())]
     return {
@@ -407,11 +449,12 @@ def manifest(files, ios_package, ios_worker, ios_version, revision):
             "data_target_bytes": 40 << 30,
         },
         "requirements": {
+            "driver_topics": DRIVER_TOPICS,
             "recovery_identity": {
                 "kind": "orchard.recovery-identity.v1",
                 "provider": {
                     "repository": "OrchardLinux/orchard",
-                    "qualified_revision": "6e2d551c309a65088da657dfd4afa150672cff07",
+                    "qualified_revision": ORCHARD_RECOVERY_REVISION,
                 },
                 "record": "/run/orchard/identity.json",
                 "exact_keys": ["profile", "ecid", "boot_id"],
@@ -433,10 +476,28 @@ def manifest(files, ios_package, ios_worker, ios_version, revision):
                 "bundle_role": "consumer",
             },
             "recovery_storage_fence": {
-                "kind": "resize-hfs.p105-storage-fence.v1",
-                "asset": "recovery/p105_storage_fence.sh",
-                "marker": "/run/p105-storage-fence",
+                "kind": "orchard.recovery-storage-fence.v1",
+                "provider": {
+                    "repository": "OrchardLinux/orchard",
+                    "qualified_revision": ORCHARD_RECOVERY_REVISION,
+                },
+                "source_path": "runtime/recovery/storage-fence",
+                "deployed_path": "/install/storage-fence",
+                "sha256": ORCHARD_STORAGE_FENCE_SHA256,
+                "owner_uid": 0,
+                "mode": "0755",
+                "link_count": 1,
+                "maximum_bytes": 65_536,
+                "marker": {
+                    "path": "/run/orchard/storage-ready",
+                    "sha256": ORCHARD_STORAGE_READY_SHA256,
+                    "bytes": 6,
+                    "owner_uid": 0,
+                    "mode": "0644",
+                    "link_count": 1,
+                },
                 "publication": "before-recovery-transport",
+                "bundle_role": "consumer",
             },
         },
         "artifacts": {
@@ -450,8 +511,6 @@ def manifest(files, ios_package, ios_worker, ios_version, revision):
                                          "sha256": QUALIFIED["device/ios9/qualified/resize-hfs-device"]},
             "linux_worker": {"path": "recovery/linux_media.py",
                              "sha256": sha(files["recovery/linux_media.py"][0])},
-            "storage_fence": {"path": "recovery/p105_storage_fence.sh",
-                              "sha256": sha(files["recovery/p105_storage_fence.sh"][0])},
         },
         "files": entries,
     }
@@ -526,10 +585,12 @@ def package(output, ios_package_path, revision=None):
     for name, expected in QUALIFIED.items():
         if sha(files[name][0]) != expected:
             raise ValueError(f"The hardware-qualified artifact changed: {name}")
+    verify_runtime_contract(files)
     with tempfile.TemporaryDirectory(prefix="resize-hfs-release-") as temporary:
         files[".build/ui/check-layout"] = (build_checker(Path(temporary), revision), 0o755)
     files[".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb"] = (package_data, 0o644)
     reject_source_paths(files)
+    reject_private_material(files)
     document = json.dumps(
         manifest(files, package_data, ios_worker, ios_version, revision),
         sort_keys=True, indent=2,
