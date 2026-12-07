@@ -26,6 +26,8 @@ PREFIX = "resize-hfs-driver"
 IOS_PACKAGE = ROOT / ".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb"
 IOS_PACKAGE_MAX_BYTES = 32 << 20
 IOS_TAR_MAX_BYTES = 64 << 20
+QUALIFIED_IOS_PACKAGE_SHA256 = "a4150f49108785bea9e9badcf4c7adf9760b35b28e85335e97796464fe05d932"
+QUALIFIED_IOS_WORKER_SHA256 = "6f02a1d25a7924746895af51382a663e8c9211cb2630829b676b7d4c67cecfca"
 DRIVER_REVISION = "c8d06ba5cddc7142844f50b5e556264c3f90e56b"
 DRIVER_TOPICS = {
     "R1.1": "c108c09b23263d1373bb2bd8b7299944db24f757",
@@ -579,6 +581,9 @@ def package(output, ios_package_path, revision=None):
     verify_executing_packager(revision)
     package_data = regular_file(ios_package_path, IOS_PACKAGE_MAX_BYTES)
     ios_worker, ios_version = inspect_ios_package(package_data)
+    if (sha(package_data) != QUALIFIED_IOS_PACKAGE_SHA256 or
+            ios_worker != QUALIFIED_IOS_WORKER_SHA256):
+        raise ValueError("The iOS package differs from the qualified R1.4 receipts.")
     files = {}
     for name, (source, mode) in SOURCES.items():
         files[name] = (committed_file(revision, source), mode)

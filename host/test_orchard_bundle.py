@@ -20,6 +20,25 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGER = ROOT / "scripts/package-orchard-driver.py"
+FAKE_WORKER = b"test-ios-worker start-bound identity-bound recovery-ticket-bound\n"
+FAKE_WORKER_SHA256 = hashlib.sha256(FAKE_WORKER).hexdigest()
+TEST_PACKAGER = (
+    "import importlib.util,pathlib,sys;"
+    "source=pathlib.Path(sys.argv[1]);"
+    "spec=importlib.util.spec_from_file_location('orchard_bundle_packager',source);"
+    "module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);"
+    "module.QUALIFIED_IOS_PACKAGE_SHA256=sys.argv[5];"
+    "module.QUALIFIED_IOS_WORKER_SHA256=sys.argv[6];"
+    "print(module.release_directory(pathlib.Path(sys.argv[2]),sys.argv[3],pathlib.Path(sys.argv[4])))"
+)
+
+
+def test_packager_command(release_root, archive_url, package):
+    return [
+        sys.executable, "-B", "-c", TEST_PACKAGER, str(PACKAGER), str(release_root),
+        archive_url, str(package), hashlib.sha256(package.read_bytes()).hexdigest(),
+        FAKE_WORKER_SHA256,
+    ]
 
 
 def tar_blob(files):
@@ -92,7 +111,7 @@ def valid_data_files():
     for name, mode in DATA_FILE_MODES.items():
         content = ("fixture:" + name).encode()
         if name == "usr/libexec/resize-hfs-cli":
-            content = b"test-ios-worker start-bound identity-bound recovery-ticket-bound\n"
+            content = FAKE_WORKER
         result.append((name, content, mode))
     return result
 
@@ -135,10 +154,10 @@ class OrchardBundle(unittest.TestCase):
         cls.release_roots = [cls.directory / "release-a", cls.directory / "release-b"]
         cls.releases = []
         for release_root in cls.release_roots:
-            subprocess.run([
-                sys.executable, "-B", PACKAGER, "--release-root", release_root,
-                "--archive-url", cls.archive_url, "--ios-package", cls.package,
-            ], check=True, cwd=cls.directory, timeout=30)
+            subprocess.run(
+                test_packager_command(release_root, cls.archive_url, cls.package),
+                check=True, cwd=cls.directory, timeout=30,
+            )
             cls.releases.append(release_root / "orchard-driver" / cls.revision)
         cls.first = cls.releases[0] / cls.archive_name
         cls.second = cls.releases[1] / cls.archive_name
@@ -163,10 +182,10 @@ class OrchardBundle(unittest.TestCase):
         package = self.directory / (name + ".deb")
         package.write_bytes(blob)
         release_root = self.directory / (name + "-release")
-        result = subprocess.run([
-            sys.executable, "-B", PACKAGER, "--release-root", release_root,
-            "--archive-url", archive_url or self.archive_url, "--ios-package", package,
-        ], capture_output=True, cwd=self.directory, env=environment, timeout=30)
+        result = subprocess.run(
+            test_packager_command(release_root, archive_url or self.archive_url, package),
+            capture_output=True, cwd=self.directory, env=environment, timeout=30,
+        )
         return result, release_root
 
     def test_archive_is_reproducible(self):
@@ -226,10 +245,10 @@ class OrchardBundle(unittest.TestCase):
             self.assertEqual(line, f"{hashlib.sha256(first_files[name].read_bytes()).hexdigest()}  {name}")
 
     def test_controlled_release_refuses_existing_revision_directory(self):
-        result = subprocess.run([
-            sys.executable, "-B", PACKAGER, "--release-root", self.release_roots[0],
-            "--archive-url", self.archive_url, "--ios-package", self.package,
-        ], capture_output=True, cwd=self.directory, timeout=30)
+        result = subprocess.run(
+            test_packager_command(self.release_roots[0], self.archive_url, self.package),
+            capture_output=True, cwd=self.directory, timeout=30,
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"release directory already exists", result.stderr)
         self.assertEqual(len(list(self.release_roots[0].rglob(".incomplete-*"))), 0)
@@ -238,18 +257,18 @@ class OrchardBundle(unittest.TestCase):
         release_root = self.directory / "failed-release"
         invalid = self.directory / "invalid.deb"
         invalid.write_bytes(b"not a Debian package")
-        result = subprocess.run([
-            sys.executable, "-B", PACKAGER, "--release-root", release_root,
-            "--archive-url", self.archive_url, "--ios-package", invalid,
-        ], capture_output=True, cwd=self.directory, timeout=30)
+        result = subprocess.run(
+            test_packager_command(release_root, self.archive_url, invalid),
+            capture_output=True, cwd=self.directory, timeout=30,
+        )
         self.assertNotEqual(result.returncode, 0)
         parent = release_root / "orchard-driver"
         self.assertFalse(parent.exists() and any(parent.iterdir()))
         invalid_url_root = self.directory / "invalid-url-release"
-        result = subprocess.run([
-            sys.executable, "-B", PACKAGER, "--release-root", invalid_url_root,
-            "--archive-url", "relative/archive.tar.gz", "--ios-package", self.package,
-        ], capture_output=True, cwd=self.directory, timeout=30)
+        result = subprocess.run(
+            test_packager_command(invalid_url_root, "relative/archive.tar.gz", self.package),
+            capture_output=True, cwd=self.directory, timeout=30,
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(invalid_url_root.exists())
 
@@ -297,6 +316,18 @@ class OrchardBundle(unittest.TestCase):
             fake_ios_package(data_files=files), "missing-recovery-ticket-bound")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"worker lacks its unit-bound commands", result.stderr)
+        parent = release_root / "orchard-driver"
+        self.assertFalse(parent.exists() and any(
+            path.name != ".orchard-driver-release.lock" for path in parent.iterdir()))
+
+    def test_cli_refuses_a_structurally_valid_package_without_the_r14_receipts(self):
+        release_root = self.directory / "unqualified-cli-release"
+        result = subprocess.run([
+            sys.executable, "-B", PACKAGER, "--release-root", release_root,
+            "--archive-url", self.archive_url, "--ios-package", self.package,
+        ], capture_output=True, cwd=self.directory, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"differs from the qualified R1.4 receipts", result.stderr)
         parent = release_root / "orchard-driver"
         self.assertFalse(parent.exists() and any(
             path.name != ".orchard-driver-release.lock" for path in parent.iterdir()))
@@ -358,7 +389,10 @@ class OrchardBundle(unittest.TestCase):
                     raise OSError("injected post-rename fsync failure")
             return real_sync(path)
 
-        with patch.object(module, "sync_directory", side_effect=fail_parent):
+        with patch.object(module, "QUALIFIED_IOS_PACKAGE_SHA256",
+                          hashlib.sha256(self.package.read_bytes()).hexdigest()), \
+                patch.object(module, "QUALIFIED_IOS_WORKER_SHA256", FAKE_WORKER_SHA256), \
+                patch.object(module, "sync_directory", side_effect=fail_parent):
             final = module.release_directory(release_root, self.archive_url, self.package)
         self.assertEqual(final, release_root / "orchard-driver" / self.revision)
         self.assertTrue((final / self.archive_name).is_file())

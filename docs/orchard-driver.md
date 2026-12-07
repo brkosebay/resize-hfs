@@ -253,6 +253,10 @@ clean-tree and unchanged-HEAD check runs after collection. The generated iOS
 package has its own bound digest and payload checks. The iOS payload gate
 requires the unit-bound `session start-bound`, `identity-bound`, and
 `recovery-ticket-bound` commands.
+Release admission pins the complete R1.4 Debian package at SHA-256
+`a4150f49108785bea9e9badcf4c7adf9760b35b28e85335e97796464fe05d932`
+and its installed `resize-hfs-cli` at SHA-256
+`6f02a1d25a7924746895af51382a663e8c9211cb2630829b676b7d4c67cecfca`.
 Its Debian ar has exactly `debian-binary`, `control.tar.gz`, and `data.tar.gz`.
 Both compressed ustar payloads have fixed path inventories, canonical names,
 regular-file or directory types, exact modes, bounded sizes, root ownership,
