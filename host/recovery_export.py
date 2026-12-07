@@ -18,7 +18,7 @@ import time
 import ipad
 import recovery
 
-EXPORTS = ipad.ROOT / ".local/recovery-exports"
+EXPORTS = ipad.STATE_ROOT / "recovery-exports"
 RECEIPT = "/var/run/resize-hfs-recovery-export.json"
 REQUEST_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 MAX_REQUEST_BYTES = 49152

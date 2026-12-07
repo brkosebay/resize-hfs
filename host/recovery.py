@@ -853,7 +853,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path, help="ResizeHFS-Recovery.json exported from the app")
-    parser.add_argument("--records", type=Path, default=ROOT/".local/recovery")
+    parser.add_argument("--records", type=Path)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("review")
     verify = sub.add_parser("verify", help="check the committed layout on normal iOS over paired USB SSH")
@@ -868,7 +868,8 @@ def main():
             p.add_argument("--confirm", required=True, metavar="PLAN_ID")
     args = parser.parse_args()
     plan, layout = ticket(args.plan)
-    directory = args.records / layout["planID"]
+    records = args.records or ipad.private_directory(ipad.STATE_ROOT / "recovery")
+    directory = records / layout["planID"]
     if args.action == "review":
         result = layout
     elif args.action == "verify":

@@ -35,6 +35,31 @@ Orchard can drive the multi-environment workflow through the versioned
 binds every receipt to the selected device and stops uncertain storage writes
 at an inspection boundary.
 
+After building the deterministic iOS package with `python3 App/package.py`,
+assemble the self-contained Orchard driver artifact with:
+
+```sh
+python3 scripts/package-orchard-driver.py .build/release/resize-hfs-driver.tar.gz
+```
+
+The archive contains the Python import closure, the iOS package and qualified
+inspection tools, the host layout checker, the Linux recovery worker and its
+storage fence, protocol documentation, and a per-file SHA-256 manifest. Its
+entry point is `resize-hfs-driver/driver/resize-hfs`. The launcher checks the
+whole extracted tree against the manifest before importing a bundled module.
+The packager also writes `<archive>.attestation.json`, a timestamp-free input
+that binds the Git revision, manifest digest, and exact archive digest. A
+publisher signature or build-system attestation over that file supplies
+authenticity; the archive's own hashes supply integrity.
+
+The manifest requires `orchard.recovery-identity.v1`. Orchard revision
+`6e2d551c309a65088da657dfd4afa150672cff07` qualifies this capability. Its
+recovery publishes the protected P105 identity record before binding the USB
+gadget. The record binds the one-boot `/install/ecid` selected by Orchard Tools
+in DFU to profile `p105ap` and the current kernel boot ID. The bundle consumes
+that external record. The recovery integrator also runs the manifest-bound
+`p105_storage_fence.sh` before exposing its transport.
+
 The November 2026 handover records the last verified iPad layout, the tested
 ARMv7 reader and how to resume after restoring the device. [P105 handover](docs/p105-handover.md)
 

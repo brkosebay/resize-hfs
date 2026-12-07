@@ -232,3 +232,65 @@ inspection receipt under the caller's durable records. That receipt keeps the
 known device result. The driver then emits it to standard output and writes a
 diagnostic to standard error. Caller receipt write failure follows the same
 result-preserving rule. Automatic mutation retry is always false.
+
+## Release artifact
+
+`scripts/package-orchard-driver.py` emits one deterministic gzip-compressed tar
+archive with a `resize-hfs-driver` top-level directory. Build the iOS package
+first, then invoke the packager with an output path. The host layout checker is
+compiled for the release host during packaging. The iOS payload gate requires
+the unit-bound `session start-bound` command. Packaging requires a clean Git
+source tree, so the recorded revision identifies every tracked input.
+
+The archive carries `MANIFEST.json`, protocol 1's Python import closure, the
+ARM iOS package, both hardware-qualified inspection CLIs, the Linux table
+worker, the boot storage fence, and this document. The manifest binds every
+runtime file by relative path, byte count, mode, and SHA-256. It also records
+the canonical host platform key, P105 identity and capacity profile, iOS worker
+digest, Python 3.9 minimum, and qualified artifact digests. Host keys use
+`system-machine`, such as `darwin-arm64`. The launcher verifies this inventory
+before it imports the driver. It also rejects every unlisted file, directory,
+link, or device node, so a new module cannot shadow a standard-library import.
+
+The packager writes `<archive>.attestation.json` beside the archive. This
+timestamp-free record binds the source Git revision, manifest SHA-256, and the
+SHA-256 of the exact gzip archive. The manifest and launcher provide integrity.
+Publisher authenticity comes from a signature or build provenance statement
+over the external attestation input. The manifest also pins driver revision
+`65128d43e85e622dda94ee95b85d7f1250dfd1e4` as this release topic's reviewed
+runtime base.
+
+Orchard Tools resolves published archives through
+`resize-hfs.orchard-driver-index.v1`, schema 1. Its `drivers` object maps the
+manifest's host platform to `url`, `bytes`, and lowercase SHA-256 fields. A
+publisher supplies those entries during a later release step.
+
+Credentials, firmware, device captures and operation receipts are outside the
+artifact. Orchard supplies its private caller records directory and ephemeral
+SSH configuration. The transaction ledger is fixed under the invoking
+account's passwd home at `.local/state/resize-hfs/driver-v1`. USB session state
+defaults beside it under
+`.local/state/resize-hfs`, or under the absolute `XDG_STATE_HOME` or
+`RESIZE_HFS_STATE_DIRECTORY` selected by the caller. Runtime state stays
+outside the verified bundle tree.
+
+### Linux recovery identity
+
+The manifest requires the external capability
+`orchard.recovery-identity.v1`. Orchard revision
+`6e2d551c309a65088da657dfd4afa150672cff07` is the qualified provider. Its
+recovery runs the identity publisher before binding the USB gadget. The bundle
+consumes the resulting capability. Orchard owns publication.
+
+Orchard Tools selects the P105 by ECID during DFU and seals that unit value into
+the one-boot recovery as `/install/ecid`. The provider requires a root-owned
+regular file with one link and rejects group or world writes. Publication
+creates a root-owned, mode-0600 `/run/orchard/identity.json` with exactly
+`profile`, `ecid`, and `boot_id`. The profile is `p105ap`, the ECID is a nonzero
+unsigned 64-bit integer bound to the selected DFU unit, and the canonical UUID
+names the current kernel boot. Invalid protected input prevents USB exposure.
+
+The recovery integrator installs the manifest-bound
+`recovery/p105_storage_fence.sh` and invokes it before exposing the recovery
+transport. The script fences every settled P105 internal block node and writes
+`/run/p105-storage-fence`. The bundled Linux worker requires that marker.

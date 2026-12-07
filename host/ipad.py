@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import shlex
@@ -36,7 +37,30 @@ READER_SHA256 = "f32d4d7f8bd998d88c38106c864976ac847d1437c2efd28af915a77e85bfee9
 DATA_BINARY = NATIVE / ".build/resize-hfs"
 QUALIFIED_DATA_SHA256 = "94c2dd8328049ad229154756e867cfb0548b6237025d8340a409656111b8468e"
 HOST_CLI = ROOT / ".build/debug/resize-hfs"
-CAPTURES = ROOT / ".local/p105"
+
+
+def state_root():
+    release = (ROOT / "MANIFEST.json").is_file()
+    configured = os.environ.get("RESIZE_HFS_STATE_DIRECTORY")
+    if configured:
+        result = Path(configured)
+    elif release:
+        account_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        base = Path(os.environ.get("XDG_STATE_HOME", account_home / ".local/state"))
+        result = base / "resize-hfs"
+    else:
+        result = ROOT / ".local"
+    if not result.is_absolute():
+        raise ValueError("The Resize HFS state directory must be absolute.")
+    if release:
+        resolved = result.resolve()
+        if resolved == ROOT or ROOT in resolved.parents:
+            raise ValueError("The Resize HFS state directory must stay outside the release bundle.")
+    return result
+
+
+STATE_ROOT = state_root()
+CAPTURES = STATE_ROOT / "p105"
 TARGET = 40 << 30
 SOURCE = 60_701_716_480
 EXTRACTS = (("lwvm-primary.bin", 4096), ("lwvm-backup.bin", 4096), ("hfs-primary.bin", 512),
@@ -107,7 +131,7 @@ def private_directory(directory):
 
 
 def control_socket(udid):
-    directory = private_directory(ROOT / ".local/ssh")
+    directory = private_directory(STATE_ROOT / "ssh")
     return directory / hashlib.sha256(udid.encode()).hexdigest()[:12]
 
 

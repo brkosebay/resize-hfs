@@ -21,6 +21,7 @@ jobs:
       - run: python3 -m unittest discover -s host -p test_ipad.py -v
       - run: python3 -m unittest discover -s host -p test_recovery.py -v
       - run: python3 -m unittest discover -s host -p test_orchard_driver.py -v
+      - run: python3 -m unittest discover -s host -p test_orchard_bundle.py -v
       - name: Check out Orchard's Python allocator
         uses: actions/checkout@v4
         with:
@@ -51,6 +52,10 @@ jobs:
           /bin/sh device/ios9/build-capabilities.sh
           /bin/sh device/ios9/build-mounted.sh
           python3 App/package.py
+          python3 scripts/package-orchard-driver.py /tmp/resize-hfs-driver-a.tar.gz
+          python3 scripts/package-orchard-driver.py /tmp/resize-hfs-driver-b.tar.gz
+          cmp /tmp/resize-hfs-driver-a.tar.gz /tmp/resize-hfs-driver-b.tar.gz
+          cmp /tmp/resize-hfs-driver-a.tar.gz.attestation.json /tmp/resize-hfs-driver-b.tar.gz.attestation.json
           python -m unittest discover -s device/ios9 -v
   linux-swift:
     runs-on: ubuntu-24.04
@@ -75,3 +80,4 @@ jobs:
       - run: python -m unittest discover -s device/ios9 -v
       - run: python -m unittest discover -s host -p test_recovery.py -v
       - run: python -m unittest discover -s host -p test_orchard_driver.py -v
+      - run: python -m unittest discover -s host -p test_orchard_bundle.py -v
