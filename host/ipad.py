@@ -20,10 +20,11 @@ import sys
 import tarfile
 import tempfile
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "device/ios9"))
 import usbmux
 from capture_headers import bounded_output
 
-ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "device/ios9"
 INSTALLED = "/private/var/root/resize-hfs"
 UI_CLI = "/usr/libexec/resize-hfs-cli"
