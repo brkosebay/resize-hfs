@@ -235,12 +235,21 @@ result-preserving rule. Automatic mutation retry is always false.
 
 ## Release artifact
 
-`scripts/package-orchard-driver.py` emits one deterministic gzip-compressed tar
-archive with a `resize-hfs-driver` top-level directory. Build the iOS package
-first, then invoke the packager with an output path. The host layout checker is
-compiled for the release host during packaging. The iOS payload gate requires
-the unit-bound `session start-bound` command. Packaging requires a clean Git
-source tree, so the recorded revision identifies every tracked input.
+`scripts/package-orchard-driver.py` emits a deterministic gzip-compressed tar
+archive with a `resize-hfs-driver` top-level directory. Its canonical release
+mode atomically creates
+`.build/release/orchard-driver/SOURCE_REVISION/` with the archive, external
+attestation input, copied manifest, one-host index, and `SHA256SUMS`. Supply an
+explicit HTTPS or absolute `file:///` archive URL so the index remains an exact
+build input. The packager refuses an existing revision directory and leaves no
+partial revision after failure.
+
+Build the iOS package first. The host layout checker is compiled for the
+release host during packaging. Every tracked bundle input and checker source
+comes from the recorded Git tree rather than a mutable working-tree path. A
+clean-tree and unchanged-HEAD check runs after collection. The generated iOS
+package has its own bound digest and payload checks. The iOS payload gate
+requires the unit-bound `session start-bound` and `identity-bound` commands.
 
 The archive carries `MANIFEST.json`, protocol 1's Python import closure, the
 ARM iOS package, both hardware-qualified inspection CLIs, the Linux table
@@ -249,8 +258,10 @@ runtime file by relative path, byte count, mode, and SHA-256. It also records
 the canonical host platform key, P105 identity and capacity profile, iOS worker
 digest, Python 3.9 minimum, and qualified artifact digests. Host keys use
 `system-machine`, such as `darwin-arm64`. The launcher verifies this inventory
-before it imports the driver. It also rejects every unlisted file, directory,
-link, or device node, so a new module cannot shadow a standard-library import.
+under `python3 -I -S -B` before it imports the driver. It also rejects every
+unlisted file, directory, link, or device node, so a new module cannot shadow a
+standard-library import. Isolated mode excludes `PYTHONPATH`, user packages,
+and `sitecustomize` from this pre-import boundary.
 
 The packager writes `<archive>.attestation.json` beside the archive. This
 timestamp-free record binds the source Git revision, manifest SHA-256, and the
@@ -262,8 +273,10 @@ runtime base.
 
 Orchard Tools resolves published archives through
 `resize-hfs.orchard-driver-index.v1`, schema 1. Its `drivers` object maps the
-manifest's host platform to `url`, `bytes`, and lowercase SHA-256 fields. A
-publisher supplies those entries during a later release step.
+manifest's host platform to `url`, `bytes`, and lowercase SHA-256 fields. The
+controlled directory writes exactly one such entry. A publisher replaces the
+local qualification URL with its authenticated HTTPS release URL during a
+later release step.
 
 Credentials, firmware, device captures and operation receipts are outside the
 artifact. Orchard supplies its private caller records directory and ephemeral

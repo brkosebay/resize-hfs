@@ -36,17 +36,22 @@ binds every receipt to the selected device and stops uncertain storage writes
 at an inspection boundary.
 
 After building the deterministic iOS package with `python3 App/package.py`,
-assemble the self-contained Orchard driver artifact with:
+assemble one controlled local qualification directory with:
 
 ```sh
-python3 scripts/package-orchard-driver.py .build/release/resize-hfs-driver.tar.gz
+python3 scripts/package-orchard-driver.py \
+  --release-root .build/release \
+  --archive-url file:///absolute/path/to/.build/release/orchard-driver/REVISION/resize-hfs-driver-darwin-arm64.tar.gz
 ```
 
-The archive contains the Python import closure, the iOS package and qualified
+Replace `REVISION` and the host suffix with the current full commit and
+platform. The revision directory contains the archive, its external
+attestation input, a byte-identical manifest copy, the one-host index, and
+`SHA256SUMS`. The archive contains the Python import closure, the iOS package and qualified
 inspection tools, the host layout checker, the Linux recovery worker and its
 storage fence, protocol documentation, and a per-file SHA-256 manifest. Its
 entry point is `resize-hfs-driver/driver/resize-hfs`. The launcher checks the
-whole extracted tree against the manifest before importing a bundled module.
+whole extracted tree under isolated Python before importing a bundled module.
 The packager also writes `<archive>.attestation.json`, a timestamp-free input
 that binds the Git revision, manifest digest, and exact archive digest. A
 publisher signature or build-system attestation over that file supplies

@@ -1,13 +1,12 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I -S -B
 # SPDX-License-Identifier: MIT
 """Verified release-bundle entry point for the Orchard Resize HFS driver."""
 import sys
 
 if sys.version_info < (3, 9):
     sys.exit("resize-hfs driver: Python 3.9 or newer is required")
-sys.dont_write_bytecode = True
-if sys.path:
-    del sys.path[0]
+if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
+    sys.exit("resize-hfs driver: invoke the executable isolated entry point")
 
 import hashlib
 import json

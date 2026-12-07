@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -25,40 +26,63 @@ QUALIFIED = {
     "device/ios9/qualified/resize-hfs-device": "f32d4d7f8bd998d88c38106c864976ac847d1437c2efd28af915a77e85bfee9a",
 }
 SOURCES = {
-    "driver/resize-hfs": (ROOT / "scripts/orchard-driver-launcher.py", 0o755),
-    "host/orchard_driver.py": (ROOT / "host/orchard_driver.py", 0o644),
-    "host/ipad.py": (ROOT / "host/ipad.py", 0o644),
-    "host/recovery.py": (ROOT / "host/recovery.py", 0o644),
-    "host/recovery_export.py": (ROOT / "host/recovery_export.py", 0o644),
-    "host/usbmux.py": (ROOT / "host/usbmux.py", 0o644),
-    "device/ios9/capture_headers.py": (ROOT / "device/ios9/capture_headers.py", 0o644),
-    "device/ios9/mounted_providers.py": (ROOT / "device/ios9/mounted_providers.py", 0o644),
-    "device/ios9/qualified/resize-hfs": (ROOT / "device/ios9/qualified/resize-hfs", 0o755),
-    "device/ios9/qualified/resize-hfs-device": (ROOT / "device/ios9/qualified/resize-hfs-device", 0o755),
-    "recovery/linux_media.py": (ROOT / "recovery/linux_media.py", 0o644),
-    "recovery/p105_storage_fence.sh": (ROOT / "recovery/p105_storage_fence.sh", 0o755),
-    "docs/orchard-driver.md": (ROOT / "docs/orchard-driver.md", 0o644),
-    "LICENSE": (ROOT / "LICENSE", 0o644),
-    "NOTICE": (ROOT / "NOTICE", 0o644),
+    "driver/resize-hfs": ("scripts/orchard-driver-launcher.py", 0o755),
+    "host/orchard_driver.py": ("host/orchard_driver.py", 0o644),
+    "host/ipad.py": ("host/ipad.py", 0o644),
+    "host/recovery.py": ("host/recovery.py", 0o644),
+    "host/recovery_export.py": ("host/recovery_export.py", 0o644),
+    "host/usbmux.py": ("host/usbmux.py", 0o644),
+    "device/ios9/capture_headers.py": ("device/ios9/capture_headers.py", 0o644),
+    "device/ios9/mounted_providers.py": ("device/ios9/mounted_providers.py", 0o644),
+    "device/ios9/qualified/resize-hfs": ("device/ios9/qualified/resize-hfs", 0o755),
+    "device/ios9/qualified/resize-hfs-device": ("device/ios9/qualified/resize-hfs-device", 0o755),
+    "recovery/linux_media.py": ("recovery/linux_media.py", 0o644),
+    "recovery/p105_storage_fence.sh": ("recovery/p105_storage_fence.sh", 0o755),
+    "docs/orchard-driver.md": ("docs/orchard-driver.md", 0o644),
+    "LICENSE": ("LICENSE", 0o644),
+    "NOTICE": ("NOTICE", 0o644),
 }
+CHECKER_SOURCES = (
+    "recovery/check_layout.c",
+    "device/ios9/layout.c",
+    "device/ios9/layout.h",
+    "device/ios9/data_resize.h",
+)
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def git_output(arguments, **options):
+    environment = dict(os.environ)
+    environment["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return subprocess.check_output(["git", "-C", ROOT, *arguments], env=environment, **options)
+
+
 def source_revision():
-    status = subprocess.check_output([
-        "git", "-C", ROOT, "status", "--porcelain=v1", "--untracked-files=all",
-    ])
+    status = git_output(["status", "--porcelain=v1", "--untracked-files=all"])
     if status:
         raise ValueError("The release source tree has uncommitted files.")
-    revision = subprocess.check_output(
-        ["git", "-C", ROOT, "rev-parse", "--verify", "HEAD"], text=True,
-    ).strip()
+    revision = git_output(["rev-parse", "--verify", "HEAD"], text=True).strip()
     if len(revision) != 40 or any(character not in "0123456789abcdef" for character in revision):
         raise ValueError("Git did not return a full source revision.")
     return revision
+
+
+def confirm_source_revision(revision):
+    if source_revision() != revision:
+        raise ValueError("The release source revision changed during packaging.")
+
+
+def committed_file(revision, path):
+    if (not isinstance(path, str) or not path or path.startswith("/") or ".." in Path(path).parts or
+            Path(path).as_posix() != path):
+        raise ValueError(f"Invalid committed release path: {path}")
+    try:
+        return git_output(["show", f"{revision}:{path}"])
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"Release input is absent from the recorded commit: {path}") from error
 
 
 def host_metadata():
@@ -130,8 +154,8 @@ def inspect_ios_package(data):
         tar_member(payload, "Library/LaunchDaemons/ca.resize-hfs.storage.plist")
     if worker.mode & 0o111 == 0 or bridge.mode & 0o111 == 0:
         raise ValueError("The iOS package workers are not executable.")
-    if b"start-bound" not in worker_data:
-        raise ValueError("The iOS package worker lacks the unit-bound session command.")
+    if b"start-bound" not in worker_data or b"identity-bound" not in worker_data:
+        raise ValueError("The iOS package worker lacks its unit-bound commands.")
     return sha(worker_data), metadata["Version"]
 
 
@@ -142,11 +166,16 @@ def regular_file(path):
     return path.read_bytes()
 
 
-def build_checker(directory):
+def build_checker(directory, revision):
+    source = directory / "source"
+    for name in CHECKER_SOURCES:
+        path = source / name
+        path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        path.write_bytes(committed_file(revision, name))
     checker = directory / "check-layout"
     subprocess.run([
         "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-        ROOT / "recovery/check_layout.c", ROOT / "device/ios9/layout.c", "-o", checker,
+        source / "recovery/check_layout.c", source / "device/ios9/layout.c", "-o", checker,
     ], check=True)
     return checker.read_bytes()
 
@@ -217,7 +246,8 @@ def manifest(files, ios_package, ios_worker, ios_version, revision):
         "artifacts": {
             "ios_package": {"path": ".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb",
                             "package_version": ios_version, "sha256": sha(ios_package),
-                            "worker_command": "session start-bound", "worker_sha256": ios_worker},
+                            "worker_command": "session start-bound",
+                            "identity_command": "identity-bound", "worker_sha256": ios_worker},
             "qualified_data_cli": {"path": "device/ios9/qualified/resize-hfs",
                                    "sha256": QUALIFIED["device/ios9/qualified/resize-hfs"]},
             "qualified_mounted_reader": {"path": "device/ios9/qualified/resize-hfs-device",
@@ -289,37 +319,134 @@ def attest(output, revision, document):
     return target
 
 
-def package(output, ios_package_path):
-    revision = source_revision()
+def package(output, ios_package_path, revision=None):
+    revision = source_revision() if revision is None else revision
     package_data = regular_file(ios_package_path)
     ios_worker, ios_version = inspect_ios_package(package_data)
     files = {}
-    for name, (path, mode) in SOURCES.items():
-        files[name] = (regular_file(path), mode)
+    for name, (source, mode) in SOURCES.items():
+        files[name] = (committed_file(revision, source), mode)
     for name, expected in QUALIFIED.items():
         if sha(files[name][0]) != expected:
             raise ValueError(f"The hardware-qualified artifact changed: {name}")
     with tempfile.TemporaryDirectory(prefix="resize-hfs-release-") as temporary:
-        files[".build/ui/check-layout"] = (build_checker(Path(temporary)), 0o755)
+        files[".build/ui/check-layout"] = (build_checker(Path(temporary), revision), 0o755)
     files[".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb"] = (package_data, 0o644)
     reject_source_paths(files)
     document = json.dumps(
         manifest(files, package_data, ios_worker, ios_version, revision),
         sort_keys=True, indent=2,
     ).encode() + b"\n"
+    confirm_source_revision(revision)
     archive(output, files, document)
     attest(output, revision, document)
-    return output
+    return output, revision, document
+
+
+def checked_archive_url(url):
+    if (not isinstance(url, str) or any(character.isspace() for character in url) or
+            not (url.startswith("https://") or url.startswith("file:///"))):
+        raise ValueError("The archive URL must be one absolute HTTPS or file URL.")
+    return url
+
+
+def write_release_file(path, data, mode=0o644):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(fd)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def release_directory(root, archive_url, ios_package_path):
+    archive_url = checked_archive_url(archive_url)
+    revision = source_revision()
+    platform_name = host_metadata()["platform"]
+    parent = root / "orchard-driver"
+    final = parent / revision
+    if final.exists() or final.is_symlink():
+        raise ValueError(f"The release directory already exists: {final}")
+    parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix=".incomplete-", dir=parent))
+    try:
+        archive_name = f"resize-hfs-driver-{platform_name}.tar.gz"
+        output = staged / archive_name
+        _, packaged_revision, document = package(output, ios_package_path, revision)
+        if packaged_revision != revision:
+            raise ValueError("The packaged source revision changed.")
+        attestation_name = archive_name + ".attestation.json"
+        manifest_name = "MANIFEST.json"
+        index_name = "index.json"
+        write_release_file(staged / manifest_name, document)
+        index = {
+            "kind": "resize-hfs.orchard-driver-index.v1",
+            "schema": 1,
+            "drivers": {
+                platform_name: {
+                    "url": archive_url,
+                    "bytes": output.stat().st_size,
+                    "sha256": sha(output.read_bytes()),
+                },
+            },
+        }
+        index_bytes = json.dumps(index, sort_keys=True, indent=2).encode() + b"\n"
+        write_release_file(staged / index_name, index_bytes)
+        checksummed = sorted((archive_name, attestation_name, manifest_name, index_name))
+        sums = "".join(
+            f"{sha((staged / name).read_bytes())}  {name}\n" for name in checksummed
+        ).encode()
+        write_release_file(staged / "SHA256SUMS", sums)
+        sync_directory(staged)
+        if final.exists() or final.is_symlink():
+            raise ValueError(f"The release directory already exists: {final}")
+        os.rename(staged, final)
+        sync_directory(parent)
+        return final
+    except BaseException:
+        if staged.exists():
+            shutil.rmtree(staged)
+        raise
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path, help="output .tar.gz path")
+    parser.add_argument("output", nargs="?", type=Path, help="output .tar.gz path")
+    parser.add_argument("--release-root", type=Path,
+                        help="atomically create orchard-driver/REVISION with archive metadata")
+    parser.add_argument("--archive-url",
+                        help="HTTPS or absolute file URL recorded in the controlled release index")
     parser.add_argument("--ios-package", type=Path, default=IOS_PACKAGE,
                         help="deterministically built Resize HFS iphoneos-arm package")
     args = parser.parse_args(argv)
+    if args.release_root is not None:
+        if args.output is not None:
+            parser.error("output cannot be combined with --release-root")
+        if args.archive_url is None:
+            parser.error("--release-root requires --archive-url")
+    elif args.output is None:
+        parser.error("provide output or --release-root")
+    elif args.archive_url is not None:
+        parser.error("--archive-url requires --release-root")
     try:
-        print(package(args.output.resolve(), args.ios_package.resolve()))
+        if args.release_root is not None:
+            result = release_directory(
+                args.release_root.resolve(), args.archive_url, args.ios_package.resolve())
+        else:
+            result = package(args.output.resolve(), args.ios_package.resolve())[0]
+        print(result)
     except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
         parser.exit(1, f"Orchard driver bundle failed: {error}\n")
 

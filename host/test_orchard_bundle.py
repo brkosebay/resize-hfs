@@ -46,7 +46,7 @@ def fake_ios_package():
     control = b"Package: ca.resize-hfs.app\nVersion: 0.1\nArchitecture: iphoneos-arm\n"
     control_tar = tar_blob([("control", control, 0o644)])
     data_tar = tar_blob([
-        ("usr/libexec/resize-hfs-cli", b"test-ios-worker start-bound\n", 0o700),
+        ("usr/libexec/resize-hfs-cli", b"test-ios-worker start-bound identity-bound\n", 0o700),
         ("usr/libexec/resize-hfs-bridge", b"test-ios-bridge\n", 0o755),
         ("Library/LaunchDaemons/ca.resize-hfs.storage.plist", b"<plist/>\n", 0o644),
     ])
@@ -62,11 +62,28 @@ class OrchardBundle(unittest.TestCase):
         cls.directory = Path(build.name)
         cls.package = cls.directory / "resize-hfs.deb"
         cls.package.write_bytes(fake_ios_package())
-        cls.first = cls.directory / "first.tar.gz"
-        cls.second = cls.directory / "second.tar.gz"
-        for output in (cls.first, cls.second):
-            subprocess.run([sys.executable, "-B", PACKAGER, output, "--ios-package", cls.package],
-                           check=True, cwd=cls.directory, timeout=30)
+        cls.revision = subprocess.check_output(
+            ["git", "-C", ROOT, "rev-parse", "--verify", "HEAD"], text=True,
+        ).strip()
+        system = platform.system().lower()
+        machine = {"aarch64": "arm64", "amd64": "x86_64"}.get(
+            platform.machine().lower(), platform.machine().lower(),
+        )
+        cls.platform = f"{system}-{machine}"
+        cls.archive_name = f"resize-hfs-driver-{cls.platform}.tar.gz"
+        cls.archive_url = (
+            f"https://example.invalid/resize-hfs/{cls.revision}/{cls.archive_name}"
+        )
+        cls.release_roots = [cls.directory / "release-a", cls.directory / "release-b"]
+        cls.releases = []
+        for release_root in cls.release_roots:
+            subprocess.run([
+                sys.executable, "-B", PACKAGER, "--release-root", release_root,
+                "--archive-url", cls.archive_url, "--ios-package", cls.package,
+            ], check=True, cwd=cls.directory, timeout=30)
+            cls.releases.append(release_root / "orchard-driver" / cls.revision)
+        cls.first = cls.releases[0] / cls.archive_name
+        cls.second = cls.releases[1] / cls.archive_name
 
     def extract(self, name):
         destination = self.directory / name
@@ -75,9 +92,13 @@ class OrchardBundle(unittest.TestCase):
             archive.extractall(destination)
         return destination / "resize-hfs-driver"
 
-    def request(self, root):
+    def request(self, root, environment=None, payload=b"{}\n"):
+        if environment is None:
+            environment = dict(os.environ)
+            environment.pop("PYTHONPATH", None)
+            environment["PYTHONNOUSERSITE"] = "1"
         return subprocess.run([root / "driver/resize-hfs", "driver", "--protocol", "1", "--request", "-"],
-                              input=b"{}\n", capture_output=True,
+                              input=payload, capture_output=True, env=environment,
                               cwd=self.directory, timeout=20)
 
     def test_archive_is_reproducible(self):
@@ -95,15 +116,81 @@ class OrchardBundle(unittest.TestCase):
             manifest = archive.extractfile("resize-hfs-driver/MANIFEST.json").read()
         self.assertEqual(attestation["manifest_sha256"], hashlib.sha256(manifest).hexdigest())
         document = json.loads(manifest)
-        revision = subprocess.check_output(
-            ["git", "-C", ROOT, "rev-parse", "--verify", "HEAD"], text=True,
-        ).strip()
-        self.assertEqual(attestation["source_revision"], revision)
-        self.assertEqual(document["source"]["revision"], revision)
+        self.assertEqual(attestation["source_revision"], self.revision)
+        self.assertEqual(document["source"]["revision"], self.revision)
         self.assertEqual(document["source"]["driver_revision"],
                          "65128d43e85e622dda94ee95b85d7f1250dfd1e4")
         self.assertEqual(stat.S_IMODE(self.first.stat().st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o644)
+
+    def test_controlled_release_inventory_index_manifest_and_checksums(self):
+        expected = {
+            "MANIFEST.json", "SHA256SUMS", "index.json", self.archive_name,
+            self.archive_name + ".attestation.json",
+        }
+        first_files = {path.name: path for path in self.releases[0].iterdir()}
+        second_files = {path.name: path for path in self.releases[1].iterdir()}
+        self.assertEqual(set(first_files), expected)
+        self.assertEqual(set(second_files), expected)
+        for name in expected:
+            self.assertEqual(first_files[name].read_bytes(), second_files[name].read_bytes())
+            self.assertEqual(stat.S_IMODE(first_files[name].stat().st_mode), 0o644)
+
+        with tarfile.open(self.first, "r:gz") as archive:
+            bundled_manifest = archive.extractfile("resize-hfs-driver/MANIFEST.json").read()
+        self.assertEqual(first_files["MANIFEST.json"].read_bytes(), bundled_manifest)
+        index = json.loads(first_files["index.json"].read_bytes())
+        self.assertEqual(index, {
+            "kind": "resize-hfs.orchard-driver-index.v1",
+            "schema": 1,
+            "drivers": {
+                self.platform: {
+                    "url": self.archive_url,
+                    "bytes": self.first.stat().st_size,
+                    "sha256": hashlib.sha256(self.first.read_bytes()).hexdigest(),
+                },
+            },
+        })
+        lines = first_files["SHA256SUMS"].read_text().splitlines()
+        names = sorted(expected - {"SHA256SUMS"})
+        self.assertEqual([line.split("  ", 1)[1] for line in lines], names)
+        for line, name in zip(lines, names):
+            self.assertEqual(line, f"{hashlib.sha256(first_files[name].read_bytes()).hexdigest()}  {name}")
+
+    def test_controlled_release_refuses_existing_revision_directory(self):
+        result = subprocess.run([
+            sys.executable, "-B", PACKAGER, "--release-root", self.release_roots[0],
+            "--archive-url", self.archive_url, "--ios-package", self.package,
+        ], capture_output=True, cwd=self.directory, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"release directory already exists", result.stderr)
+        self.assertEqual(len(list(self.release_roots[0].rglob(".incomplete-*"))), 0)
+
+    def test_controlled_release_failure_leaves_no_partial_revision(self):
+        release_root = self.directory / "failed-release"
+        invalid = self.directory / "invalid.deb"
+        invalid.write_bytes(b"not a Debian package")
+        result = subprocess.run([
+            sys.executable, "-B", PACKAGER, "--release-root", release_root,
+            "--archive-url", self.archive_url, "--ios-package", invalid,
+        ], capture_output=True, cwd=self.directory, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        parent = release_root / "orchard-driver"
+        self.assertFalse(parent.exists() and any(parent.iterdir()))
+        invalid_url_root = self.directory / "invalid-url-release"
+        result = subprocess.run([
+            sys.executable, "-B", PACKAGER, "--release-root", invalid_url_root,
+            "--archive-url", "relative/archive.tar.gz", "--ios-package", self.package,
+        ], capture_output=True, cwd=self.directory, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(invalid_url_root.exists())
+
+    def test_bundle_sources_are_read_from_the_recorded_commit(self):
+        root = self.extract("committed")
+        expected = subprocess.check_output([
+            "git", "-C", ROOT, "show", self.revision + ":scripts/orchard-driver-launcher.py",
+        ])
+        self.assertEqual((root / "driver/resize-hfs").read_bytes(), expected)
 
     def test_manifest_binds_the_complete_tree_and_modes(self):
         root = self.extract("manifest")
@@ -118,6 +205,8 @@ class OrchardBundle(unittest.TestCase):
         self.assertEqual(manifest["artifacts"]["ios_package"]["package_version"], "0.1")
         self.assertEqual(manifest["artifacts"]["ios_package"]["worker_command"],
                          "session start-bound")
+        self.assertEqual(manifest["artifacts"]["ios_package"]["identity_command"],
+                         "identity-bound")
         system = platform.system().lower()
         machine = {"aarch64": "arm64", "amd64": "x86_64"}.get(
             platform.machine().lower(), platform.machine().lower(),
@@ -183,6 +272,26 @@ class OrchardBundle(unittest.TestCase):
         self.assertEqual([event["status"] for event in replay_events], ["failed"])
         self.assertEqual(replay_events[0]["request_sha256"], events[0]["request_sha256"])
 
+    def test_isolated_entrypoint_ignores_pythonpath_and_sitecustomize(self):
+        root = self.extract("isolated")
+        hostile = self.directory / "hostile-pythonpath"
+        hostile.mkdir()
+        hashlib_marker = self.directory / "hostile-hashlib-loaded"
+        site_marker = self.directory / "hostile-sitecustomize-loaded"
+        (hostile / "hashlib.py").write_text(
+            f"open({str(hashlib_marker)!r}, 'w').write('loaded')\nraise RuntimeError('hostile hashlib')\n"
+        )
+        (hostile / "sitecustomize.py").write_text(
+            f"open({str(site_marker)!r}, 'w').write('loaded')\nraise RuntimeError('hostile site')\n"
+        )
+        environment = {**os.environ, "PYTHONPATH": str(hostile), "PYTHONNOUSERSITE": "0"}
+        result = self.request(root, environment)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(hashlib_marker.exists())
+        self.assertFalse(site_marker.exists())
+        self.assertNotIn(b"RuntimeError", result.stderr)
+        self.assertIn(b"request and command must select protocol 1", result.stderr)
+
     def test_ticket_receiver_imports_from_the_unrelated_directory(self):
         root = self.extract("receiver")
         state = self.directory / "external-state"
@@ -196,7 +305,12 @@ class OrchardBundle(unittest.TestCase):
             "assert recovery_export.MAX_REQUEST_BYTES == 49152; "
             "ipad.private_directory(recovery_export.EXPORTS)"
         )
-        environment = {**os.environ, "RESIZE_HFS_STATE_DIRECTORY": str(state)}
+        environment = dict(os.environ)
+        environment.pop("PYTHONPATH", None)
+        environment.update({
+            "PYTHONNOUSERSITE": "1",
+            "RESIZE_HFS_STATE_DIRECTORY": str(state),
+        })
         result = subprocess.run([sys.executable, "-B", "-c", program], capture_output=True, env=environment,
                                 cwd=self.directory, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
