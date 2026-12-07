@@ -398,6 +398,7 @@ def validate_request(request: dict, raw: bytes, recipe_raw: bytes) -> None:
             "index_sha256",
             "archive_sha256",
             "manifest_sha256",
+            "launch_contract_sha256",
             "recipe_sha256",
         }
         and REPOSITORY.fullmatch(str(provider.get("repository", ""))) is not None
@@ -405,7 +406,13 @@ def validate_request(request: dict, raw: bytes, recipe_raw: bytes) -> None:
         and provider.get("recipe_sha256") == sha256(recipe_raw),
         "request provider identity differs",
     )
-    for field in ("index_sha256", "archive_sha256", "manifest_sha256", "recipe_sha256"):
+    for field in (
+        "index_sha256",
+        "archive_sha256",
+        "manifest_sha256",
+        "launch_contract_sha256",
+        "recipe_sha256",
+    ):
         full_sha256(provider.get(field), f"provider {field}")
     target = request.get("target")
     require(
@@ -645,6 +652,7 @@ def boot_payload_sha256(request: dict, files: Dict[str, dict]) -> str:
             "repository": provider["repository"],
             "revision": provider["revision"],
         },
+        "launch_contract_sha256": provider["launch_contract_sha256"],
         "target": {
             "board": request["target"]["board"],
             "hardware_model": request["target"]["hardware_model"],
@@ -734,6 +742,7 @@ def materialize(recipe_path: Path, request_path: Path, output: Path) -> None:
             "index_sha256": provider["index_sha256"],
             "archive_sha256": provider["archive_sha256"],
             "manifest_sha256": provider["manifest_sha256"],
+            "launch_contract_sha256": provider["launch_contract_sha256"],
         },
         "request_sha256": sha256(request_raw),
         "route": {"name": ROUTE, "protocol": 1},

@@ -229,6 +229,7 @@ def request_document(recipe_raw: bytes, paths: dict, client: Path, host: Path) -
             "index_sha256": "2" * 64,
             "archive_sha256": "3" * 64,
             "manifest_sha256": "4" * 64,
+            "launch_contract_sha256": sha256(canonical(package.LAUNCH_DESCRIPTION)),
             "recipe_sha256": sha256(recipe_raw),
         },
         "client_public_key_path": str(client),
@@ -361,6 +362,12 @@ class MaterializerTests(unittest.TestCase):
         manifest = json.loads(manifest_raw)
         self.assertEqual(canonical(manifest), manifest_raw)
         self.assertEqual(manifest["kind"], "resize-hfs.native-materialization.v1")
+        self.assertEqual(
+            manifest["provider"]["launch_contract_sha256"],
+            json.loads(self.fixture.request.read_bytes())["provider"][
+                "launch_contract_sha256"
+            ],
+        )
         self.assertEqual(len(manifest["files"]), 8)
         ranges = {item["role"]: item for item in manifest["ramdisk"]["changed_ranges"]}
         self.assertEqual(set(ranges), set(self.fixture.module.PATCHES))
@@ -401,6 +408,28 @@ class MaterializerTests(unittest.TestCase):
             self.fixture.module.materialize(
                 self.fixture.recipe, linked_request, self.root / "linked-output"
             )
+
+    def test_launch_contract_digest_is_bound_into_the_boot_payload(self) -> None:
+        original_output = self.root / "original-launch"
+        self.fixture.module.materialize(
+            self.fixture.recipe, self.fixture.request, original_output
+        )
+        request = json.loads(self.fixture.request.read_bytes())
+        request["provider"]["launch_contract_sha256"] = "5" * 64
+        changed_request = self.root / "changed-launch-request.json"
+        write(changed_request, compact(request), 0o600)
+        changed_output = self.root / "changed-launch"
+        self.fixture.module.materialize(
+            self.fixture.recipe, changed_request, changed_output
+        )
+        original = json.loads((original_output / "MANIFEST.json").read_bytes())
+        changed = json.loads((changed_output / "MANIFEST.json").read_bytes())
+        self.assertNotEqual(
+            original["boot_payload_sha256"], changed["boot_payload_sha256"]
+        )
+        self.assertEqual(
+            changed["provider"]["launch_contract_sha256"], "5" * 64
+        )
 
     def test_rejects_wrong_client_key_and_request_mode(self) -> None:
         bad_private = self.root / "bad-client"
