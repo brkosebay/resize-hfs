@@ -52,9 +52,7 @@ jobs:
           /bin/sh device/ios9/build-capabilities.sh
           /bin/sh device/ios9/build-mounted.sh
           python3 App/package.py
-          python3 scripts/package-orchard-driver.py --release-root /tmp/resize-hfs-release-a --archive-url https://example.invalid/resize-hfs-driver.tar.gz
-          python3 scripts/package-orchard-driver.py --release-root /tmp/resize-hfs-release-b --archive-url https://example.invalid/resize-hfs-driver.tar.gz
-          diff -r /tmp/resize-hfs-release-a /tmp/resize-hfs-release-b
+          python3 scripts/package-orchard-driver.py --inspect-ios-package
           python -m unittest discover -s device/ios9 -v
   linux-swift:
     runs-on: ubuntu-24.04

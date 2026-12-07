@@ -332,6 +332,45 @@ class OrchardBundle(unittest.TestCase):
         self.assertFalse(parent.exists() and any(
             path.name != ".orchard-driver-release.lock" for path in parent.iterdir()))
 
+    def test_ci_inspection_reports_structure_without_admitting_a_release(self):
+        result = subprocess.run([
+            sys.executable, "-B", PACKAGER, "--inspect-ios-package",
+            "--ios-package", self.package,
+        ], capture_output=True, cwd=self.directory, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        evidence = json.loads(result.stdout)
+        self.assertEqual(evidence, {
+            "kind": "resize-hfs.ios-package-inspection.v1",
+            "schema": 1,
+            "bytes": self.package.stat().st_size,
+            "sha256": hashlib.sha256(self.package.read_bytes()).hexdigest(),
+            "package_version": "0.1",
+            "worker_sha256": FAKE_WORKER_SHA256,
+            "matches_qualified_release": False,
+        })
+
+        invalid = self.directory / "inspection-missing-command.deb"
+        files = [
+            (name, b"test-ios-worker start-bound identity-bound\n", mode)
+            if name == "usr/libexec/resize-hfs-cli" else (name, content, mode)
+            for name, content, mode in valid_data_files()
+        ]
+        invalid.write_bytes(fake_ios_package(data_files=files))
+        rejected = subprocess.run([
+            sys.executable, "-B", PACKAGER, "--inspect-ios-package",
+            "--ios-package", invalid,
+        ], capture_output=True, cwd=self.directory, timeout=30)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"worker lacks its unit-bound commands", rejected.stderr)
+
+    def test_ci_inspection_cannot_be_combined_with_release_output(self):
+        result = subprocess.run([
+            sys.executable, "-B", PACKAGER, "--inspect-ios-package",
+            "--ios-package", self.package, self.directory / "unexpected.tar.gz",
+        ], capture_output=True, cwd=self.directory, timeout=30)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"cannot be combined with release output options", result.stderr)
+
     def test_packager_ignores_ambient_git_repository_and_object_environment(self):
         environment = dict(os.environ)
         environment.update({

@@ -253,6 +253,11 @@ clean-tree and unchanged-HEAD check runs after collection. The generated iOS
 package has its own bound digest and payload checks. The iOS payload gate
 requires the unit-bound `session start-bound`, `identity-bound`, and
 `recovery-ticket-bound` commands.
+CI invokes `--inspect-ios-package` for packages built by its current Xcode
+toolchain. That mode checks the complete Debian and ustar inventories, modes,
+metadata, package identity, and worker commands, then emits their byte counts
+and SHA-256 values. Controlled release packaging applies the hardware receipt
+gate below after the same structural inspection.
 Release admission pins the complete R1.4 Debian package at SHA-256
 `a4150f49108785bea9e9badcf4c7adf9760b35b28e85335e97796464fe05d932`
 and its installed `resize-hfs-cli` at SHA-256

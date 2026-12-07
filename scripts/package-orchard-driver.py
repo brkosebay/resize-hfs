@@ -741,6 +741,24 @@ def release_directory(root, archive_url, ios_package_path):
             raise
 
 
+def inspect_ios_package_file(path):
+    data = regular_file(path, IOS_PACKAGE_MAX_BYTES)
+    worker_sha256, version = inspect_ios_package(data)
+    package_sha256 = sha(data)
+    return {
+        "kind": "resize-hfs.ios-package-inspection.v1",
+        "schema": 1,
+        "bytes": len(data),
+        "sha256": package_sha256,
+        "package_version": version,
+        "worker_sha256": worker_sha256,
+        "matches_qualified_release": (
+            package_sha256 == QUALIFIED_IOS_PACKAGE_SHA256 and
+            worker_sha256 == QUALIFIED_IOS_WORKER_SHA256
+        ),
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", nargs="?", type=Path, help="output .tar.gz path")
@@ -750,8 +768,13 @@ def main(argv=None):
                         help="HTTPS or absolute file URL recorded in the controlled release index")
     parser.add_argument("--ios-package", type=Path, default=IOS_PACKAGE,
                         help="deterministically built Resize HFS iphoneos-arm package")
+    parser.add_argument("--inspect-ios-package", action="store_true",
+                        help="inspect package structure without admitting a release")
     args = parser.parse_args(argv)
-    if args.release_root is not None:
+    if args.inspect_ios_package:
+        if args.output is not None or args.release_root is not None or args.archive_url is not None:
+            parser.error("--inspect-ios-package cannot be combined with release output options")
+    elif args.release_root is not None:
         if args.output is not None:
             parser.error("output cannot be combined with --release-root")
         if args.archive_url is None:
@@ -761,6 +784,11 @@ def main(argv=None):
     elif args.archive_url is not None:
         parser.error("--archive-url requires --release-root")
     try:
+        if args.inspect_ios_package:
+            print(json.dumps(
+                inspect_ios_package_file(args.ios_package.resolve()), sort_keys=True,
+            ))
+            return
         if args.release_root is not None:
             result = release_directory(
                 args.release_root.resolve(), args.archive_url, args.ios_package.resolve())
