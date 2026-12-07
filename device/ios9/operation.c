@@ -366,6 +366,20 @@ static int verify(int mount, int dir, struct operation *op, int acknowledge, int
     return 1;
 }
 
+int operation_recovery_snapshot(int mount, int dir, const char *plan_id,
+                                struct data_snapshot *snapshot) {
+    struct operation op;
+    char binding[ID_SIZE];
+    if (!snapshot || !valid_id(plan_id) || !read_head(dir, &op) ||
+        strcmp(op.id, plan_id) || op.phase != COMPLETE || op.target != P105_TARGET_BYTES ||
+        op.observed != op.target || op.error_number || owner_pid(dir) != 0 ||
+        !observe(mount, dir, snapshot, binding, 0, NULL, NULL) ||
+        strcmp(binding, op.binding) || snapshot->filesystem_bytes != op.target ||
+        snapshot->provider_bytes != P105_DATA_BYTES)
+        return 0;
+    return 1;
+}
+
 static int handle(int argc, char **argv, char **env, int mount, int dir, const char *legacy,
                   const char *legacy_state, int active, int ack) {
     struct operation head;

@@ -23,6 +23,7 @@ static const char journal_name[] = ".resize-hfs-data-v1";
 static const char done_name[] = ".resize-hfs-data-done-v1";
 static const char usage[] =
     "resize-hfs identity | identity-bound ECID | inspect | headers | plan --data-size 40GiB | apply PLAN_ID | status [PLAN_ID] | verify PLAN_ID | done PLAN_ID\n"
+    "resize-hfs recovery-ticket-bound PLAN_ID ECID linux 0 TARGET_BYTES\n"
     "resize-hfs session plan BYTES | session start|apply BYTES PLAN_ID | session start-bound BYTES PLAN_ID ECID | session status | session stop|verify|result|done PLAN_ID\n";
 
 struct receipt {
@@ -48,16 +49,23 @@ static int parse_ecid(const char *text, uint64_t *value) {
     return (unsigned long long)*value == parsed;
 }
 
-static int report_identity(const char *expected) {
-    uint64_t observed = 0, wanted = 0;
-    char product[32], build[32];
-    if (!read_platform_ecid(&observed) ||
-        !read_sysctl_string("hw.machine", product, sizeof(product)) ||
-        !read_sysctl_string("kern.osversion", build, sizeof(build)) ||
-        (expected && (!parse_ecid(expected, &wanted) || observed != wanted))) {
+static int platform_identity(const char *expected, char product[32], char build[32],
+                             uint64_t *observed) {
+    uint64_t wanted = 0;
+    if (!read_platform_ecid(observed) ||
+        !read_sysctl_string("hw.machine", product, 32) ||
+        !read_sysctl_string("kern.osversion", build, 32) ||
+        (expected && (!parse_ecid(expected, &wanted) || *observed != wanted))) {
         fputs("The device identity differs from the bound request.\n", stderr);
         return 0;
     }
+    return 1;
+}
+
+static int report_identity(const char *expected) {
+    uint64_t observed = 0;
+    char product[32], build[32];
+    if (!platform_identity(expected, product, build, &observed)) return 0;
     printf("{\"schemaVersion\":1,\"scope\":\"device_identity\","
            "\"productType\":\"%s\",\"buildVersion\":\"%s\",\"ecid\":\"0x%llx\"}\n",
            product, build, (unsigned long long)observed);
@@ -178,6 +186,131 @@ static int verify(int mount_fd, const char *wanted, const struct receipt *r, int
            "\"journalState\":\"%s\",\"filesystemBytes\":%llu,\"providerBytes\":%llu,"
            "\"newlyReleasedBytes\":0,\"unmountedFsckPerformed\":false}\n",
            id, r->state, (unsigned long long)s.filesystem_bytes, (unsigned long long)P105_DATA_BYTES);
+    return 1;
+}
+
+static int hex_nibble(char value) {
+    return value >= '0' && value <= '9' ? value - '0' :
+        value >= 'a' && value <= 'f' ? value - 'a' + 10 : -1;
+}
+
+static int print_hex(const unsigned char *bytes, size_t size) {
+    static const char digits[] = "0123456789abcdef";
+    char output[2 * LAYOUT_HEADER + 1];
+    if (size > LAYOUT_HEADER) return 0;
+    for (size_t i = 0; i < size; ++i) {
+        output[2*i] = digits[bytes[i] >> 4];
+        output[2*i+1] = digits[bytes[i] & 15];
+    }
+    output[2*size] = '\0';
+    return fputs(output, stdout) >= 0;
+}
+
+static unsigned little16(const unsigned char *p) {
+    return (unsigned)p[0] | (unsigned)p[1] << 8;
+}
+
+static int exact_p105_map(const struct layout *layout, int allocated) {
+    unsigned whole = (unsigned)(P105_MEDIA_BYTES / P105_CHUNK_BYTES);
+    for (unsigned slot = 0; slot < 1024; ++slot) {
+        unsigned expected;
+        if (!slot) expected = 0xf000;
+        else if (slot >= whole) expected = 0xf3ff;
+        else if (slot <= 41) expected = slot - 1;
+        else if (slot <= 681) expected = 0x1000 | (slot - 42);
+        else if (slot <= 946)
+            expected = allocated ? 0x2000 | (slot - 682) : 0x1000 | (slot - 42);
+        else expected = 0xf111;
+        if (little16(layout->header + 0x800 + 2 * slot) != expected) return 0;
+    }
+    return 1;
+}
+
+static int exact_p105_layout(const struct layout *layout, int allocated) {
+    const struct partition *system = &layout->parts[0], *data = &layout->parts[1];
+    if (layout->media != P105_MEDIA_BYTES || layout->chunk != P105_CHUNK_BYTES ||
+        layout->data != 1 || layout->count != (allocated ? 3U : 2U) ||
+        system->kind != PART_HFS || strcmp(system->name, "System") ||
+        system->begin != UINT64_C(24576) || system->end != UINT64_C(2716184576) ||
+        system->attributes || data->kind != PART_HFS || strcmp(data->name, "Data") ||
+        data->begin != UINT64_C(2716184576) ||
+        data->end != (allocated ? UINT64_C(45665857536) : UINT64_C(63417901056)) ||
+        data->attributes != UINT64_C(0x3000000000000) || !exact_p105_map(layout, allocated))
+        return 0;
+    if (!allocated) return layout->empty_slots == 6;
+    const struct partition *linux = &layout->parts[2];
+    return layout->empty_slots == 5 && linux->kind == PART_LINUX &&
+        !strcmp(linux->name, "Linux") && linux->begin == UINT64_C(45665857536) &&
+        linux->end == UINT64_C(63417901056) && !linux->attributes;
+}
+
+static int recovery_ticket_material(int mount_fd, int directory, const char *resize_id,
+                                    const char *expected_ecid) {
+    struct data_snapshot s;
+    struct layout before;
+    struct layout_plan plan;
+    char product[32], build[32], binding[P105_ID_LENGTH + 1];
+    uint64_t ecid = 0;
+    unsigned char linux_id[16], identity[12];
+    if (!platform_identity(expected_ecid, product, build, &ecid) ||
+        !operation_recovery_snapshot(mount_fd, directory, resize_id, &s))
+        return 0;
+    const char *issue = layout_read(s.headers.primary, s.headers.backup, &before);
+    if (issue || !exact_p105_layout(&before, 0)) {
+        fputs(issue ? issue : "The live table differs from the qualified physical P105 profile.\n", stderr);
+        return 0;
+    }
+    char seed[192];
+    int seed_length = snprintf(seed, sizeof(seed),
+                               "resize-hfs/recovery-ticket/1/%s/%s",
+                               resize_id, expected_ecid);
+    if (seed_length <= 0 || (size_t)seed_length >= sizeof(seed)) return 0;
+    sha256_hex(seed, (size_t)seed_length, binding);
+    for (size_t i = 0; i < sizeof(linux_id); ++i) {
+        int high = hex_nibble(binding[2*i]), low = hex_nibble(binding[2*i+1]);
+        if (high < 0 || low < 0) return 0;
+        linux_id[i] = (unsigned char)(high << 4 | low);
+    }
+    linux_id[6] = (unsigned char)((linux_id[6] & 0x0f) | 0x40);
+    linux_id[8] = (unsigned char)((linux_id[8] & 0x3f) | 0x80);
+    // Recovery allocates the released tail after the completed HFS shrink. Treat
+    // the entire current filesystem as retained so this ticket cannot authorize
+    // another shrink from a mutable free-space observation.
+    issue = layout_plan(&before, s.filesystem_bytes, s.filesystem_bytes,
+                        P105_BLOCK, P105_TARGET_BYTES, CREATE_LINUX, 0, linux_id, &plan);
+    if (issue) { fprintf(stderr, "%s\n", issue); return 0; }
+    uint64_t linux_bytes = P105_DATA_BYTES - P105_TARGET_BYTES;
+    unsigned mapped = 0;
+    for (unsigned i = 1; i < before.media / before.chunk; ++i)
+        if (layout_chunk_owner(&plan.after, i) == 2) ++mapped;
+    if (!exact_p105_layout(&plan.after, 1) || !plan.created_linux || plan.erased ||
+        plan.after.count != 3 ||
+        plan.after.parts[2].kind != PART_LINUX ||
+        plan.after.parts[2].begin != before.parts[before.data].begin + P105_TARGET_BYTES ||
+        plan.after.parts[2].end != before.parts[before.data].end ||
+        plan.after.parts[2].end - plan.after.parts[2].begin != linux_bytes || mapped != 265) {
+        fputs("The allocated Linux ticket differs from the P105 policy.\n", stderr);
+        return 0;
+    }
+    memcpy(identity, s.headers.hfs + 16, 4);
+    memcpy(identity + 4, s.headers.hfs + 104, 8);
+    if (printf("{\"schemaVersion\":1,\"scope\":\"recovery_ticket_material\","
+           "\"product\":\"%s\",\"build\":\"%s\",\"ecid\":\"0x%llx\","
+           "\"resizePlanID\":\"%s\",\"filesystemBytes\":%llu,\"usedBytes\":%llu,"
+           "\"blockBytes\":%u,\"requestedBytes\":%llu,\"targetBytes\":%llu,"
+           "\"space\":\"linux\",\"replaceFollowing\":false,\"linuxBytes\":%llu,"
+           "\"mappedChunks\":%u,\"beforeHex\":\"",
+           product, build, (unsigned long long)ecid, resize_id,
+           (unsigned long long)s.filesystem_bytes,
+           (unsigned long long)s.filesystem_bytes, P105_BLOCK,
+           (unsigned long long)P105_TARGET_BYTES, (unsigned long long)P105_TARGET_BYTES,
+           (unsigned long long)linux_bytes, mapped) < 0 ||
+        !print_hex(before.header, LAYOUT_HEADER) ||
+        fputs("\",\"afterHex\":\"", stdout) < 0 ||
+        !print_hex(plan.after.header, LAYOUT_HEADER) ||
+        fputs("\",\"volumeIdentityHex\":\"", stdout) < 0 ||
+        !print_hex(identity, sizeof(identity)) || fputs("\"}\n", stdout) < 0)
+        return 0;
     return 1;
 }
 
@@ -303,6 +436,14 @@ int main(int argc, char **argv, char **environment) {
     if (argc == 2 && !strcmp(argv[1], "identity")) return report_identity(NULL) ? 0 : 1;
     if (argc == 3 && !strcmp(argv[1], "identity-bound")) return report_identity(argv[2]) ? 0 : 1;
     if (argc == 2 && !strcmp(argv[1], "inspect")) return inspect_mounted();
+    int bound_ticket = argc == 7 && !strcmp(argv[1], "recovery-ticket-bound") &&
+        valid_id(argv[2]) && !strcmp(argv[4], "linux") && !strcmp(argv[5], "0") &&
+        !strcmp(argv[6], "42949672960");
+    if (bound_ticket) {
+        char product[32], build[32];
+        uint64_t observed = 0;
+        if (!platform_identity(argv[3], product, build, &observed)) return 1;
+    }
     int bound_start = argc == 6 && !strcmp(argv[1], "session") &&
         !strcmp(argv[2], "start-bound") && valid_id(argv[4]);
     if (bound_start) {
@@ -322,7 +463,8 @@ int main(int argc, char **argv, char **environment) {
     int worker = argc == 3 && !strcmp(argv[1], "_worker");
     int with_id = argc == 3 && (status || worker || !strcmp(argv[1], "apply") || !strcmp(argv[1], "start") ||
                                  !strcmp(argv[1], "verify") || !strcmp(argv[1], "done"));
-    if (!(headers || plan || status || with_id || session) || (with_id && !valid_id(argv[2]))) {
+    if (!(headers || plan || status || with_id || session || bound_ticket) ||
+        (with_id && !valid_id(argv[2]))) {
         fputs(usage, stderr);
         return 2;
     }
@@ -342,7 +484,15 @@ int main(int argc, char **argv, char **environment) {
         if (directory >= 0 && !fstat(directory, &home) && !fstat(mount_fd, &mount) &&
             S_ISDIR(home.st_mode) && home.st_uid == geteuid() && !(home.st_mode & 0022) &&
             home.st_dev == mount.st_dev) {
-            if (session) {
+            if (bound_ticket) {
+                struct receipt old;
+                if (read_receipt(directory, &old)) {
+                    char *status_args[] = {argv[0], "session", "status", NULL};
+                    ok = operation_command(3, status_args, environment, mount_fd, directory,
+                                           old.id, old.state, old.worker_pid, old.acknowledged);
+                    if (ok) ok = recovery_ticket_material(mount_fd, directory, argv[2], argv[3]);
+                }
+            } else if (session) {
                 struct receipt old;
                 if (read_receipt(directory, &old)) {
                     ok = operation_command(argc, argv, environment, mount_fd, directory, old.id, old.state,

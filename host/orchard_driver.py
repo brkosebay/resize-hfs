@@ -40,7 +40,8 @@ SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SAFE_ALIAS = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}")
 FORBIDDEN_KEY = re.compile(r"password|passwd|passphrase|credential|private[_-]?key|secret|token", re.I)
 COMMON_FIELDS = {"protocol", "operation", "run_id", "target", "records_directory"}
-OPTIONAL_FIELDS = {"target_bytes", "plan_id", "ticket", "ssh", "environment"}
+OPTIONAL_FIELDS = {"target_bytes", "plan_id", "ticket", "ssh", "environment",
+                   "dispatch_intent_sha256", "ticket_policy"}
 TERMINAL_STATUSES = {"ok", "needs-action", "blocked-inspection", "failed"}
 DISPATCH_STATES = {"not-started", "possible", "reported", "replayed"}
 STATE_ROOT = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/resize-hfs/driver-v1"
@@ -59,6 +60,8 @@ result = {"uid": info.st_uid, "mode": stat.S_IMODE(info.st_mode),
 print(json.dumps(result, sort_keys=True, separators=(",", ":")))'''
 LINUX_IDENTITY_COMMAND = "python3 -c " + shlex.quote(LINUX_IDENTITY_SCRIPT)
 UNSUPPORTED_SSH = {"include", "match"}
+TICKET_POLICY = {"space": "linux", "replace_following": False}
+POLICY_OPERATIONS = {"ios-plan", "ios-shrink", "ios-collect-ticket"}
 
 
 class ProtocolError(ValueError):
@@ -349,11 +352,28 @@ def validate_request(raw, cli_protocol):
     elif target_bytes is not None and (type(target_bytes) is not int or target_bytes <= 0):
         raise ProtocolError("target_bytes must be a positive integer.")
     plan_id = raw.get("plan_id")
-    if operation in {"ios-shrink", "ios-collect-ticket", "linux-apply"} and (
+    if operation in {"ios-shrink", "ios-collect-ticket", "linux-apply", "status"} and (
             not isinstance(plan_id, str) or not HEX64.fullmatch(plan_id)):
         raise ProtocolError("This operation requires the reviewed 64-digit plan_id.")
     if plan_id is not None and (not isinstance(plan_id, str) or not HEX64.fullmatch(plan_id)):
         raise ProtocolError("plan_id must be a lowercase 64-digit SHA-256 value.")
+    dispatch_intent_sha256 = raw.get("dispatch_intent_sha256")
+    if operation == "status" or operation in MUTATIONS:
+        if (not isinstance(dispatch_intent_sha256, str) or
+                not HEX64.fullmatch(dispatch_intent_sha256)):
+            raise ProtocolError(
+                "Mutation and status requests require dispatch_intent_sha256 as lowercase SHA-256.")
+    elif dispatch_intent_sha256 is not None:
+        raise ProtocolError("dispatch_intent_sha256 is valid only for mutation and status requests.")
+    ticket_policy = raw.get("ticket_policy")
+    if operation in POLICY_OPERATIONS:
+        if (not isinstance(ticket_policy, dict) or set(ticket_policy) != set(TICKET_POLICY) or
+                ticket_policy != TICKET_POLICY):
+            raise ProtocolError(
+                "This P105 flow requires ticket_policy space linux and replace_following false.")
+        request["ticket_policy"] = TICKET_POLICY.copy()
+    elif ticket_policy is not None:
+        raise ProtocolError("ticket_policy is valid only for the iOS plan, shrink and ticket operations.")
     ticket = raw.get("ticket")
     if operation in {"native-prove", "linux-preflight", "linux-apply", "ios-verify"}:
         if not isinstance(ticket, str):
@@ -605,30 +625,31 @@ def ios_plan(request):
     if (not isinstance(plan_id, str) or not HEX64.fullmatch(plan_id) or
             plan.get("targetBytes") != request["target_bytes"]):
         raise ProtocolError("The iOS worker returned a plan for another target.")
-    return Outcome({"inspection": inspection, "plan": plan, "planID": plan_id})
+    return Outcome({"inspection": inspection, "plan": plan, "planID": plan_id,
+                    "ticketPolicy": request["ticket_policy"]})
 
 
 def ios_collect_ticket(request):
     with ios_session(request) as session:
         ios_identity(request, session)
         checked_ios_platform(request, session)
-        raw, bound_identity, operation = recovery_export.receive_export(
+        (raw, ticket, layout, bound_identity, operation,
+         material) = recovery_export.receive_policy_ticket(
+            session, request["target"], request["plan_id"], request["target_bytes"],
+            request["ticket_policy"])
+        saved = recovery_export.save_policy_ticket(
+            raw, ticket, layout, Path(request["records_directory"]))
+        acknowledged = recovery_export.acknowledge_policy_ticket(
             session, request["target"], request["plan_id"], request["target_bytes"])
-        if raw is None:
-            return Outcome({"state": "waiting-for-export", "identity": bound_identity,
-                            "operation": operation}, "needs-action", "export-ticket")
-        saved = recovery_export.save_driver_export(
-            raw, Path(request["records_directory"]), request["target"], request["target_bytes"])
-        recovery_export.acknowledge(
-            session, saved["request_id"], saved["path"], evidence=saved,
-            target_ecid=request["target"]["ecid"])
     ticket = saved["ticket"]
     result = {"kind": "resize-hfs.ios-collect-ticket.v1", "schema": 1,
               "path": str(saved["path"]), "ticketSHA256": saved["ticket_sha256"],
               "recoveryPlanID": saved["layout"]["planID"], "ticketKind": ticket["kind"],
               "product": ticket["product"], "build": ticket["build"],
-              "requestID": saved["request_id"], "identity": bound_identity,
-              "operation": operation}
+              "resizePlanID": request["plan_id"], "identity": bound_identity,
+              "operation": operation, "acknowledgement": acknowledged,
+              "ticketPolicy": request["ticket_policy"],
+              "materialSHA256": digest(material), "source": "recovery-ticket-bound"}
     return Outcome(result)
 
 
@@ -646,6 +667,7 @@ def ios_shrink(request, gate):
             raise ProtocolError("The live iOS plan differs from the reviewed mutation.")
         bind_admission(
             request, inspection_sha256=digest(inspection), plan_sha256=digest(plan),
+            ticket_policy=request["ticket_policy"],
             dispatch_identity={"mechanism": "resize-hfs-cli:session-start-bound",
                                "expected_ecid": request["target"]["ecid"]})
         gate()
@@ -656,6 +678,7 @@ def ios_shrink(request, gate):
     if (result.get("schemaVersion") != 1 or result.get("state") != "submitted" or
             result.get("planID") != request["plan_id"]):
         raise InspectionRequired("The iOS resize result differs from the submitted plan.")
+    result = {**result, "ticketPolicy": request["ticket_policy"]}
     if request.get("ticket") is None:
         return Outcome(result, "needs-action", "collect-ticket")
     return Outcome(result)
@@ -674,22 +697,38 @@ def native_prove(request):
 
 def linux_preflight(request):
     _, plan, layout, directory = ticket_context(request)
+    recovery.checked_linux_transition(plan, layout)
     remote = remote_for(request)
-    linux_identity(request, remote)
-    return Outcome(recovery.preflight(remote, plan, layout, directory))
+    identity = linux_identity(request, remote)
+    expected_identity = {"profile": identity["profile"], "ecid": int(identity["ecid"], 16),
+                         "boot_id": identity["boot_id"]}
+    return Outcome(recovery.preflight(
+        remote, plan, layout, directory, expected_identity=expected_identity))
 
 
 def linux_apply(request, gate):
     _, plan, layout, directory = ticket_context(request)
+    recovery.checked_linux_transition(plan, layout)
     remote = remote_for(request)
     try:
         identity = linux_identity(request, remote)
+        expected_identity = {"profile": identity["profile"],
+                             "ecid": int(identity["ecid"], 16),
+                             "boot_id": identity["boot_id"]}
         proof, preflight, worker = recovery.admit_apply(
             plan, layout, directory, request["plan_id"])
+        fresh = recovery.revalidate_apply(
+            remote, plan, layout, proof, preflight, worker, expected_identity)
     except FileExistsError as error:
         raise InspectionRequired(str(error)) from error
     bind_admission(request, proof_sha256=recovery.document_sha(proof),
                    preflight_sha256=recovery.document_sha(preflight), plan_id=layout["planID"],
+                   orchard_recovery_revision=recovery.ORCHARD_RECOVERY_REVISION,
+                   storage_fence_sha256=recovery.STORAGE_FENCE_SHA256,
+                   update_request_sha256=fresh["updateRequestSHA256"],
+                   update_capabilities_sha256=fresh["updateCapabilitiesSHA256"],
+                   update_provider=fresh["provider"],
+                   live_preflight_sha256=recovery.document_sha(fresh),
                    dispatch_identity={"mechanism": "linux-worker-identity-guard",
                                       "profile": identity["profile"], "ecid": identity["ecid"],
                                       "boot_id": identity["boot_id"]})
@@ -697,8 +736,9 @@ def linux_apply(request, gate):
     try:
         result = recovery.dispatch_apply(
             remote, plan, layout, directory, request["plan_id"], proof, preflight, worker,
-            {"profile": identity["profile"], "ecid": int(identity["ecid"], 16),
-             "boot_id": identity["boot_id"]})
+            expected_identity, fresh)
+    except recovery.UpdateInspectionRequired as error:
+        return Outcome(error.result, "blocked-inspection", "inspect-media")
     except (OSError, subprocess.SubprocessError, FileExistsError) as error:
         raise InspectionRequired("The Linux write reply is uncertain; inspect both headers.") from error
     return Outcome(result)
@@ -713,7 +753,8 @@ def ios_verify(request):
 
 def local_record_evidence(directory):
     names = ("offline-proof.json", "linux-preflight.json", "write-intent.json",
-             "recovery-readback.json", "mounted-readback.json")
+             "recovery-readback.json", "recovery-failure-readback.json",
+             "mounted-readback.json")
     result, parsed, issues = {}, {}, []
     for name in names:
         path = directory / name
@@ -772,9 +813,16 @@ def stable_mutation_evidence(request, operation, plan_id):
             raw = read_private_file(
                 intent_path, 1 << 20, "stable mutation intent", required_mode=0o600)
             evidence["intent_sha256"] = hashlib.sha256(raw).hexdigest()
-            intent = validate_intent(
-                json.loads(raw, object_pairs_hook=unique_object), synthetic, key)
-            evidence["intent_receipt_sha256"] = intent["receipt_sha256"]
+            candidate = json.loads(raw, object_pairs_hook=unique_object)
+            bound_request = dict(synthetic)
+            bound_request["dispatch_intent_sha256"] = candidate.get(
+                "dispatch_intent_sha256")
+            intent = validate_intent(candidate, bound_request, key)
+            if intent["dispatch_intent_sha256"] != request["dispatch_intent_sha256"]:
+                evidence["issues"].append("dispatch-intent-conflict")
+                intent = None
+            else:
+                evidence["intent_receipt_sha256"] = intent["receipt_sha256"]
         except (ProtocolError, UnicodeDecodeError, json.JSONDecodeError, OSError):
             evidence["issues"].append("invalid-stable-intent")
     if terminal_path.exists() or terminal_path.is_symlink():
@@ -816,45 +864,74 @@ def ios_mutation_observation(operation, expected_plan_id):
     return "inspection-required", plan_id, issues
 
 
-def linux_mutation_observation(plan, media):
+def linux_mutation_observation(plan, layout, media):
     try:
+        recovery.checked_linux_transition(plan, layout)
         before = recovery.sha(recovery.decoded(plan["before"], recovery.BLOCK))
         after = recovery.sha(recovery.decoded(plan["after"], recovery.BLOCK))
     except (KeyError, TypeError, ValueError):
         return "inspection-required", ["invalid-status-ticket"]
     hashes = media.get("headerSHA256") if isinstance(media, dict) else None
-    if (media.get("pair") if isinstance(media, dict) else None) == "original" and hashes == [before, before]:
+    if (not isinstance(media, dict) or
+            media.get("orchardRecoveryRevision") != recovery.ORCHARD_RECOVERY_REVISION or
+            media.get("storageFenceSHA256") != recovery.STORAGE_FENCE_SHA256):
+        return "inspection-required", ["unqualified-linux-recovery"]
+    pair = media.get("pair")
+    try:
+        recovery.checked_update_evidence(
+            plan, media, state="inspect", identical=pair != "mixed",
+            updated=True if pair == "proposed" else False if pair == "original" else None)
+    except ValueError:
+        return "inspection-required", ["unqualified-linux-updater"]
+    flags = media["updateCapabilities"]["flags"]
+    available = bool(flags & recovery.APPLE_SFTL_LWVM_CAP_UPDATE_AVAILABLE)
+    consumed = bool(flags & recovery.APPLE_SFTL_LWVM_CAP_UPDATE_CONSUMED)
+    if pair == "original" and hashes == [before, before] and available and not consumed:
         return "not-started", []
-    if (media.get("pair") if isinstance(media, dict) else None) == "proposed" and hashes == [after, after]:
+    if pair == "proposed" and hashes == [after, after]:
         return "completed", []
     return "inspection-required", ["linux-media-needs-inspection"]
 
 
 def mutation_status_receipt(request, operation, plan_id, media_state, observation,
-                            stable, local_intent_sha256, issues):
+                            stable, local_intent_sha256, issues, live_mutation):
     if operation not in MUTATIONS:
         raise ProtocolError("A mutation status receipt requires a named mutation.")
     issues = sorted(set(issues + stable["issues"]))
     started = stable["intent_present"] or local_intent_sha256 is not None
-    if media_state == "completed" and not issues:
+    durable_complete = (stable["intent_receipt_sha256"] is not None and
+                        stable["terminal_receipt_sha256"] is not None)
+    if media_state == "completed" and durable_complete and not issues:
         state = "completed"
     elif media_state == "not-started" and not started and not stable["terminal_present"] and not issues:
         state = "not-started"
     else:
         state = "inspection-required"
+    mutation_count = int(state == "completed" or started or stable["terminal_present"] or
+                         live_mutation)
     record = {"kind": "resize-hfs.driver.mutation-status.v1", "schema": 1,
               "operation": operation, "plan_id": plan_id, "state": state,
+              "dispatch_intent_sha256": request["dispatch_intent_sha256"],
+              "mutation_count": mutation_count,
               "observation_sha256": digest(observation),
               "intent_receipt_sha256": stable["intent_receipt_sha256"],
               "terminal_receipt_sha256": stable["terminal_receipt_sha256"],
               "local_intent_sha256": local_intent_sha256,
               "ledger_key": stable["ledger_key"], "issues": issues}
+    if operation == "linux-apply":
+        record.update(orchard_recovery_revision=recovery.ORCHARD_RECOVERY_REVISION,
+                      storage_fence_sha256=recovery.STORAGE_FENCE_SHA256,
+                      update_request_sha256=observation.get("update_request_sha256"),
+                      update_capabilities_sha256=observation.get(
+                          "update_capabilities_sha256"),
+                      update_provider=observation.get("update_provider"))
     record["receipt_sha256"] = digest(record)
     return record
 
 
 def status(request):
-    result = {"records": {}}
+    result = {"records": {},
+              "dispatchIntentSHA256": request["dispatch_intent_sha256"]}
     plan = layout = directory = None
     parsed_records, issues = {}, []
     if request.get("ticket"):
@@ -871,9 +948,13 @@ def status(request):
         operation_name = "linux-apply"
         try:
             remote = remote_for(request)
-            linux_identity(request, remote)
-            result["media"] = recovery.run_linux(remote, plan, None, "inspect")
-            media_state, media_issues = linux_mutation_observation(plan, result["media"])
+            identity = linux_identity(request, remote)
+            expected_identity = {"profile": identity["profile"],
+                                 "ecid": int(identity["ecid"], 16),
+                                 "boot_id": identity["boot_id"]}
+            result["media"] = recovery.run_linux(
+                remote, plan, None, "inspect", expected_identity=expected_identity)
+            media_state, media_issues = linux_mutation_observation(plan, layout, result["media"])
             issues.extend(media_issues)
         except (OSError, ValueError, KeyError, ProtocolError,
                 subprocess.SubprocessError) as error:
@@ -890,11 +971,9 @@ def status(request):
                 result["inspection"] = checked_ios_identity(
                     request, session, json_command(session, ipad.UI_CLI + " inspect"))
                 result["operation"] = json_command(session, ipad.UI_CLI + " session status")
-            media_state, observed_plan_id, ios_issues = ios_mutation_observation(
+            media_state, _observed_plan_id, ios_issues = ios_mutation_observation(
                 result["operation"], plan_id)
             issues.extend(ios_issues)
-            if observed_plan_id is not None:
-                plan_id = observed_plan_id
         except (OSError, ValueError, KeyError, ProtocolError,
                 subprocess.SubprocessError) as error:
             result["mediaError"] = str(error)
@@ -917,13 +996,26 @@ def status(request):
     observation = {"environment": environment,
                    "media_sha256": digest(result["media"]) if "media" in result else None,
                    "media_error_sha256": media_error_sha256,
+                   "update_request_sha256": (result.get("media") or {}).get(
+                       "updateRequestSHA256"),
+                   "update_capabilities_sha256": (result.get("media") or {}).get(
+                       "updateCapabilitiesSHA256"),
+                   "update_provider": (result.get("media") or {}).get("provider"),
                    "device_operation_sha256": digest(result["operation"]) if "operation" in result else None,
                    "records": result["records"],
                    "stable_intent_sha256": stable["intent_sha256"],
                    "stable_terminal_sha256": stable["terminal_sha256"]}
+    if environment == "ios":
+        live_mutation = bool(result.get("operation", {}).get("planID"))
+    elif environment == "linux":
+        flags = result.get("media", {}).get("updateCapabilities", {}).get("flags", 0)
+        live_mutation = (result.get("media", {}).get("pair") in {"mixed", "proposed"} or
+                         bool(flags & recovery.APPLE_SFTL_LWVM_CAP_UPDATE_CONSUMED))
+    else:
+        live_mutation = False
     normalized = mutation_status_receipt(
         request, operation_name, plan_id, media_state, observation, stable,
-        local_intent_sha256, issues)
+        local_intent_sha256, issues, live_mutation)
     result["mutationStatus"] = normalized
     if normalized["state"] == "inspection-required":
         return Outcome(result, "blocked-inspection", "inspect-media")
@@ -951,9 +1043,10 @@ def request_digest(request):
 
 
 def mutation_key(request):
+    target_bytes = QUALIFIED_DATA_BYTES if request["operation"] == "ios-shrink" else None
     return digest({"protocol": PROTOCOL, "target": request["target"],
                    "operation": request["operation"], "plan_id": request["plan_id"],
-                   "target_bytes": request.get("target_bytes")})
+                   "target_bytes": target_bytes})
 
 
 def terminal_event(request, request_sha, outcome=None, *, status_value=None, message=None,
@@ -972,6 +1065,7 @@ def terminal_event(request, request_sha, outcome=None, *, status_value=None, mes
              "ssh_config_sha256": request.get("_ssh_config_sha256"),
              "observed_identity": request.get("_observed_identity"),
              "intent_receipt_sha256": request.get("_intent_receipt_sha256"),
+             "dispatch_intent_sha256": request.get("dispatch_intent_sha256"),
              "ledger_key": ledger_key, "mutation_count": mutation_count,
              "dispatch_state": dispatch_state, "completed_at_ns": time.time_ns(),
              "needs_action": outcome.needs_action if outcome else "inspect-media" if status_name == "blocked-inspection" else None,
@@ -996,6 +1090,7 @@ def validate_terminal(event, request, request_sha):
         "ticket_sha256": request.get("_ticket_sha256"),
         "ssh_config_sha256": request.get("_ssh_config_sha256"),
         "intent_receipt_sha256": request.get("_intent_receipt_sha256"),
+        "dispatch_intent_sha256": request.get("dispatch_intent_sha256"),
         "ledger_key": mutation_key(request) if request["operation"] in MUTATIONS else None,
         "automatic_retry": False,
     }
@@ -1021,6 +1116,7 @@ def rejected_event(number, raw_line, message):
              "target": None, "request_sha256": hashlib.sha256(raw_line.encode()).hexdigest(),
              "plan_id": None, "ticket_sha256": None, "ssh_config_sha256": None,
              "observed_identity": None, "intent_receipt_sha256": None, "ledger_key": None,
+             "dispatch_intent_sha256": None,
              "mutation_count": 0, "dispatch_state": "not-started",
              "completed_at_ns": time.time_ns(), "needs_action": None,
              "automatic_retry": False, "result": None,
@@ -1062,6 +1158,7 @@ def intent_record(request, key):
     record = {"kind": "resize-hfs.driver.intent.v1", "protocol": PROTOCOL,
               "target": request["target"], "operation": request["operation"],
               "plan_id": request["plan_id"], "ledger_key": key,
+              "dispatch_intent_sha256": request["dispatch_intent_sha256"],
               "admission": admission, "admission_sha256": digest(admission),
               "created_at_ns": time.time_ns()}
     record["receipt_sha256"] = digest(record)
@@ -1071,8 +1168,12 @@ def intent_record(request, key):
 def validate_intent(record, request, key):
     expected = {"kind": "resize-hfs.driver.intent.v1", "protocol": PROTOCOL,
                 "target": request["target"], "operation": request["operation"],
-                "plan_id": request["plan_id"], "ledger_key": key}
+                "plan_id": request["plan_id"], "ledger_key": key,
+                "dispatch_intent_sha256": request["dispatch_intent_sha256"]}
     admission = record.get("admission")
+    ticket = request.get("_ticket_context")
+    expected_update_request = (recovery.update_request_sha256(ticket[1])
+                               if request["operation"] == "linux-apply" and ticket else None)
     environment = "ios" if request["operation"] == "ios-shrink" else "linux"
     if (not receipt_valid(record) or any(record.get(name) != value for name, value in expected.items()) or
             not isinstance(admission, dict) or record.get("admission_sha256") != digest(admission) or
@@ -1080,9 +1181,25 @@ def validate_intent(record, request, key):
             not dispatch_identity_matches(admission, request["operation"], request["target"]) or
             not isinstance(admission.get("ssh_config_sha256"), str) or
             not HEX64.fullmatch(admission["ssh_config_sha256"]) or
+            (request["operation"] == "ios-shrink" and
+             admission.get("ticket_policy") != TICKET_POLICY) or
             (request["operation"] == "linux-apply" and
              (not isinstance(admission.get("ticket_sha256"), str) or
-              not HEX64.fullmatch(admission["ticket_sha256"])))):
+              not HEX64.fullmatch(admission["ticket_sha256"]) or
+              admission.get("orchard_recovery_revision") != recovery.ORCHARD_RECOVERY_REVISION or
+              admission.get("storage_fence_sha256") != recovery.STORAGE_FENCE_SHA256 or
+              not isinstance(admission.get("update_request_sha256"), str) or
+              not HEX64.fullmatch(admission["update_request_sha256"]) or
+              admission["update_request_sha256"] != expected_update_request or
+              not isinstance(admission.get("update_capabilities_sha256"), str) or
+              not HEX64.fullmatch(admission["update_capabilities_sha256"]) or
+              not isinstance(admission.get("live_preflight_sha256"), str) or
+              not HEX64.fullmatch(admission["live_preflight_sha256"]) or
+              not isinstance(admission.get("update_provider"), dict) or
+              set(admission["update_provider"]) != {"name", "dev"} or
+              admission["update_provider"].get("name") != "applesftl0" or
+              not isinstance(admission["update_provider"].get("dev"), str) or
+              not re.fullmatch(r"[0-9]+:[0-9]+", admission["update_provider"]["dev"])))):
         raise ProtocolError("The stable mutation intent failed validation.")
     return record
 
@@ -1093,6 +1210,7 @@ def restore_intent_evidence(request, intent):
     request["_ssh_config_sha256"] = admission["ssh_config_sha256"]
     request["_observed_identity"] = admission["identity"]
     request["_intent_receipt_sha256"] = intent["receipt_sha256"]
+    request["dispatch_intent_sha256"] = intent["dispatch_intent_sha256"]
 
 
 def dispatch_identity_matches(admission, operation, target):
@@ -1110,7 +1228,8 @@ def validate_ledger_terminal(record, request, key, intent):
     expected = {"kind": "resize-hfs.driver.terminal.v1", "protocol": PROTOCOL,
                 "target": request["target"], "operation": request["operation"],
                 "plan_id": request["plan_id"], "ledger_key": key,
-                "mutation_count": 1, "automatic_retry": False}
+                "mutation_count": 1, "automatic_retry": False,
+                "dispatch_intent_sha256": intent["dispatch_intent_sha256"]}
     admission = intent["admission"]
     if (not receipt_valid(record) or any(record.get(name) != value for name, value in expected.items()) or
             record.get("status") not in TERMINAL_STATUSES or
@@ -1137,11 +1256,13 @@ def save_caller_terminal(path, event, request):
             raw = read_private_file(path, 1 << 20, "caller terminal receipt", required_mode=0o600)
             try:
                 saved_request = dict(request)
-                saved_request["_intent_receipt_sha256"] = json.loads(
-                    raw, object_pairs_hook=unique_object).get("intent_receipt_sha256")
+                saved_event = json.loads(raw, object_pairs_hook=unique_object)
+                saved_request["_intent_receipt_sha256"] = saved_event.get(
+                    "intent_receipt_sha256")
+                saved_request["dispatch_intent_sha256"] = saved_event.get(
+                    "dispatch_intent_sha256")
                 saved = validate_terminal(
-                    json.loads(raw, object_pairs_hook=unique_object), saved_request,
-                    event["request_sha256"])
+                    saved_event, saved_request, saved_event.get("request_sha256"))
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
                 raise ProtocolError("The saved caller terminal is invalid.") from error
             if request["operation"] not in MUTATIONS and request["operation"] not in REFRESH_OPERATIONS:

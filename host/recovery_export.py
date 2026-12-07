@@ -32,6 +32,10 @@ PLAN_FIELDS = {"kind", "product", "build", "before", "after", "volumeIdentity",
 STATUS_FIELDS = {"schemaVersion", "protocol", "state", "planID", "workerPID", "beforeBytes",
                  "targetBytes", "observedBytes", "stepBytes", "recordTime", "kernelErrno",
                  "canStop", "stopRequested", "acknowledged"}
+MATERIAL_FIELDS = {"schemaVersion", "scope", "product", "build", "ecid", "resizePlanID",
+                   "filesystemBytes", "usedBytes", "blockBytes", "requestedBytes",
+                   "targetBytes", "space", "replaceFollowing", "linuxBytes", "mappedChunks",
+                   "beforeHex", "afterHex", "volumeIdentityHex"}
 
 REQUEST_PATH = "'Library/Application Support/ResizeHFS/USBExport.json'"
 READ_REQUEST = f"""
@@ -117,6 +121,110 @@ def receive_export(session, target, plan_id, target_bytes):
     if len(export) > MAX_REQUEST_BYTES:
         raise ValueError("The USB export exceeds the maximum size.")
     return export or None, identity, operation
+
+
+def policy_ticket_command(target, plan_id, target_bytes, policy):
+    if (policy != {"space": "linux", "replace_following": False} or
+            not re.fullmatch(r"0x[0-9a-f]{8,16}", target.get("ecid", "")) or
+            not re.fullmatch(r"[0-9a-f]{64}", plan_id) or target_bytes != 40 << 30):
+        raise ValueError("The bound recovery-ticket policy is invalid.")
+    return (shlex.quote(ipad.UI_CLI) + " recovery-ticket-bound " + plan_id + " " +
+            target["ecid"][2:] + " linux 0 " + str(target_bytes))
+
+
+def receive_policy_ticket(session, target, plan_id, target_bytes, policy,
+                          checker=recovery.CHECKER):
+    raw = ipad.bounded_session_output(
+        session, policy_ticket_command(target, plan_id, target_bytes, policy), 32768,
+        "Bound Resize HFS allocated recovery ticket", timeout=20)
+    operation_raw, separator, material_raw = raw.partition(b"\n")
+    if not separator or not material_raw or b"\n" in material_raw.rstrip(b"\n"):
+        raise ValueError("The bound recovery-ticket response is incomplete.")
+    operation = parse_line(operation_raw, "bound resize status")
+    if not completed_resize_status(operation, plan_id, target_bytes):
+        raise ValueError("The bound recovery-ticket status is not the completed reviewed resize plan.")
+    material = parse_line(material_raw, "bound recovery-ticket material")
+    if (set(material) != MATERIAL_FIELDS or material.get("schemaVersion") != 1 or
+            type(material.get("schemaVersion")) is not int or
+            material.get("scope") != "recovery_ticket_material" or
+            material.get("product") != target["product"] or
+            material.get("build") != target["build"] or material.get("ecid") != target["ecid"] or
+            material.get("resizePlanID") != plan_id or
+            material.get("filesystemBytes") != target_bytes or
+            type(material.get("usedBytes")) is not int or
+            material["usedBytes"] != target_bytes or
+            material.get("blockBytes") != 4096 or
+            material.get("requestedBytes") != target_bytes or
+            material.get("targetBytes") != target_bytes or material.get("space") != "linux" or
+            material.get("replaceFollowing") is not False or
+            material.get("linuxBytes") != 17_752_043_520 or
+            material.get("mappedChunks") != 265):
+        raise ValueError("The bound recovery-ticket material differs from the selected target policy.")
+    encoded = {}
+    for name, size in (("beforeHex", 4096), ("afterHex", 4096),
+                       ("volumeIdentityHex", 12)):
+        value = material.get(name)
+        if (not isinstance(value, str) or len(value) != size * 2 or
+                not re.fullmatch(r"[0-9a-f]+", value)):
+            raise ValueError("The bound recovery-ticket binary material is invalid.")
+        encoded[name] = base64.b64encode(bytes.fromhex(value)).decode("ascii")
+    ticket = {"kind": "resize-hfs.recovery.v1", "product": target["product"],
+              "build": target["build"], "before": encoded["beforeHex"],
+              "after": encoded["afterHex"], "volumeIdentity": encoded["volumeIdentityHex"],
+              "filesystemBytes": material["filesystemBytes"],
+              "usedBytes": material["usedBytes"], "blockBytes": material["blockBytes"],
+              "requestedBytes": material["requestedBytes"],
+              "targetBytes": material["targetBytes"], "space": "linux",
+              "replaceFollowing": False}
+    ticket_raw = json.dumps(ticket, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    try:
+        parsed, layout = recovery.ticket_bytes(ticket_raw, checker)
+        recovery.checked_linux_transition(parsed, layout)
+        recovery.checked_p105_linux_headers(parsed)
+    except (KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+        raise ValueError("The allocated recovery ticket failed validation.") from error
+    expected_linux_id = bytearray(hashlib.sha256(
+        ("resize-hfs/recovery-ticket/1/" + plan_id + "/" + target["ecid"][2:]).encode()
+    ).digest()[:16])
+    expected_linux_id[6] = (expected_linux_id[6] & 0x0f) | 0x40
+    expected_linux_id[8] = (expected_linux_id[8] & 0x3f) | 0x80
+    after = bytes.fromhex(material["afterHex"])
+    if after[0x200 + 2 * 128 + 16:0x200 + 2 * 128 + 32] != expected_linux_id:
+        raise ValueError("The allocated Linux identity differs from the bound resize request.")
+    identity = {"schemaVersion": 1, "scope": "device_identity",
+                "productType": target["product"], "buildVersion": target["build"],
+                "ecid": target["ecid"]}
+    return ticket_raw, parsed, layout, identity, operation, material
+
+
+def save_policy_ticket(raw, parsed, layout, directory):
+    """Publish one canonical native ticket under its derived recovery plan ID."""
+    if not isinstance(raw, bytes) or not isinstance(parsed, dict) or not isinstance(layout, dict):
+        raise ValueError("The allocated recovery ticket is incomplete.")
+    plan_id = layout.get("planID")
+    if not isinstance(plan_id, str) or not re.fullmatch(r"[0-9a-f]{64}", plan_id):
+        raise ValueError("The allocated recovery plan ID is invalid.")
+    destination = durable_child(Path(directory), plan_id) / "ResizeHFS-Recovery.json"
+    immutable_bytes(destination, raw)
+    return {"path": destination, "plan": raw, "ticket": parsed, "layout": layout,
+            "ticket_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def acknowledge_policy_ticket(session, target, resize_plan_id, target_bytes):
+    """Acknowledge the completed HFS operation after its ticket is durable."""
+    if (not re.fullmatch(r"0x[0-9a-f]{8,16}", target.get("ecid", "")) or
+            not re.fullmatch(r"[0-9a-f]{64}", resize_plan_id)):
+        raise ValueError("The policy-ticket acknowledgement binding is invalid.")
+    helper = shlex.quote(ipad.UI_CLI)
+    command = (helper + " identity-bound " + target["ecid"][2:] + " >/dev/null && exec " +
+               helper + " session done " + resize_plan_id)
+    raw = ipad.bounded_session_output(
+        session, command, 8192, "Bound Resize HFS ticket acknowledgement", timeout=20)
+    operation = parse_line(raw.rstrip(b"\n"), "bound ticket acknowledgement")
+    if (not completed_resize_status(operation, resize_plan_id, target_bytes) or
+            operation.get("acknowledged") is not True):
+        raise ValueError("The Resize HFS ticket acknowledgement was not durable.")
+    return operation
 
 
 def parse_driver_export(raw, target, target_bytes, checker=recovery.CHECKER):

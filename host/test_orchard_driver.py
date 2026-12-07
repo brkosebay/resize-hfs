@@ -6,12 +6,14 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import struct
 import tempfile
 import threading
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
+import zlib
 
 import orchard_driver as driver
 
@@ -29,6 +31,68 @@ IOS_EVIDENCE = {"package": "ca.resize-hfs.app", "version": "0.1",
                 "architecture": "iphoneos-arm", "package_sha256": hashlib.sha256(IOS_PACKAGE).hexdigest(),
                 "worker_sha256": hashlib.sha256(IOS_WORKER).hexdigest(), "worker_bytes": len(IOS_WORKER)}
 IOS_SNAPSHOT = (IOS_PACKAGE, IOS_EVIDENCE, IOS_WORKER)
+
+
+def driver_ticket(plan_id=PLAN_ID):
+    def physical(name):
+        value = bytearray((driver.recovery.ROOT / "Fixtures" / name /
+                           "lwvm-primary.bin").read_bytes())
+        count = struct.unpack_from("<I", value, 40)[0]
+        for index in range(count):
+            descriptor = 0x200 + 128 * index
+            begin, end = struct.unpack_from("<QQ", value, descriptor + 32)
+            struct.pack_into("<QQ", value, descriptor + 32, begin + 20480, end + 20480)
+        value[44:48] = bytes(4)
+        struct.pack_into("<I", value, 44, zlib.crc32(value))
+        return bytes(value)
+    before, after = physical("p105-40gib"), physical("p105-allocated")
+    plan = {"before": base64.b64encode(before).decode(),
+            "after": base64.b64encode(after).decode(),
+            "space": "linux", "replaceFollowing": False}
+    layout = {"planID": plan_id, "createdLinux": True, "erased": 0,
+              "dataBefore": 2, "dataAfter": 1, "orchardAfter": 0,
+              "freeBefore": 0, "freeAfter": 0}
+    return plan, layout
+
+
+def linux_media(plan, pair, *, flags=None):
+    updated = pair == "proposed"
+    flags = flags if flags is not None else (0xdf if updated else 0x7f)
+    values = (1, 64, driver.recovery.BLOCK, 2 * driver.recovery.BLOCK,
+              driver.recovery.BLOCK, 0, driver.recovery.BACKUP // driver.recovery.BLOCK,
+              3, flags, *([0] * 7))
+    raw = struct.pack("=16I", *values)
+    inventory = [
+        {"name": "applesftl0", "dev": "8:0", "partition": None,
+         "start": None, "size": None},
+        {"name": "applesftl0p1", "dev": "8:1", "partition": 1,
+         "start": 48, "size": 5_305_000},
+        {"name": "applesftl0p2", "dev": "8:2", "partition": 2,
+         "start": 5_305_048, "size": 83_886_080 if updated else 118_558_040},
+    ]
+    if updated:
+        inventory.append({"name": "applesftl0p3", "dev": "8:3", "partition": 3,
+                          "start": 89_191_128, "size": 34_671_960})
+    before = hashlib.sha256(base64.b64decode(plan["before"])).hexdigest()
+    after = hashlib.sha256(base64.b64decode(plan["after"])).hexdigest()
+    hashes = [before, before] if pair == "original" else [after, after]
+    if pair == "mixed":
+        hashes = [before, after]
+    return {"pair": pair, "headerSHA256": hashes,
+            "orchardRecoveryRevision": driver.recovery.ORCHARD_RECOVERY_REVISION,
+            "storageFenceSHA256": driver.recovery.STORAGE_FENCE_SHA256,
+            "updateCapabilities": {"abiVersion": 1, "structBytes": 64,
+                "headerBytes": driver.recovery.BLOCK,
+                "requestBytes": 2 * driver.recovery.BLOCK,
+                "logicalBlockBytes": driver.recovery.BLOCK,
+                "primaryLBA": 0,
+                "backupLBA": driver.recovery.BACKUP // driver.recovery.BLOCK,
+                "supportedTransitions": 3, "flags": flags},
+            "updateCapabilitiesSHA256": hashlib.sha256(
+                b"resize-hfs/apple-sftl-lwvm-caps/1\0" + raw).hexdigest(),
+            "updateRequestSHA256": driver.recovery.update_request_sha256(plan),
+            "provider": {"name": "applesftl0", "dev": "8:0"},
+            "inventory": inventory}
 
 
 def ios_operation(state, plan_id=PLAN_ID):
@@ -80,10 +144,15 @@ class DriverTests(unittest.TestCase):
         }
         if operation != "status":
             request["ssh"] = {"alias": "root@test", "config": str(self.config)}
+        if operation == "status" or operation in driver.MUTATIONS:
+            request["dispatch_intent_sha256"] = "d" * 64
+        if operation == "status":
+            request["plan_id"] = PLAN_ID
         if operation in {"ios-prepare", "ios-collect-ticket"}:
             request["environment"] = "ios"
         if operation in {"ios-plan", "ios-shrink", "ios-collect-ticket"}:
             request["target_bytes"] = 40 << 30
+            request["ticket_policy"] = {"space": "linux", "replace_following": False}
         if operation in {"ios-shrink", "ios-collect-ticket", "linux-apply"}:
             request["plan_id"] = PLAN_ID
         if operation in {"native-prove", "linux-preflight", "linux-apply", "ios-verify"}:
@@ -106,8 +175,19 @@ class DriverTests(unittest.TestCase):
                                   "expected_ecid": ECID_TEXT} if environment == "ios" else
                                  {"mechanism": "linux-worker-identity-guard", "profile": "p105ap",
                                   "ecid": ECID_TEXT, "boot_id": BOOT_ID})
+            qualification = ({"ticket_policy": driver.TICKET_POLICY.copy()}
+                             if environment == "ios" else
+                             {"orchard_recovery_revision":
+                              driver.recovery.ORCHARD_RECOVERY_REVISION,
+                              "storage_fence_sha256": driver.recovery.STORAGE_FENCE_SHA256,
+                              "update_request_sha256": driver.recovery.update_request_sha256(
+                                  driver_ticket(request["plan_id"])[0]),
+                              "update_capabilities_sha256": "b" * 64,
+                              "live_preflight_sha256": "c" * 64,
+                              "update_provider": {"name": "applesftl0", "dev": "8:0"}})
             driver.bind_admission(
-                request, evidence_sha256="a" * 64, dispatch_identity=dispatch_identity)
+                request, evidence_sha256="a" * 64, dispatch_identity=dispatch_identity,
+                **qualification)
             if before_gate is not None:
                 before_gate(request)
             gate()
@@ -128,9 +208,10 @@ class DriverTests(unittest.TestCase):
                 stack.enter_context(patch.dict(driver.HANDLERS, {request["operation"]: handler}))
             if "ticket" in request:
                 layout_id = ticket_plan_id or request.get("plan_id") or PLAN_ID
+                plan, layout = driver_ticket(layout_id)
                 stack.enter_context(patch.object(
                     driver.recovery, "ticket_bytes",
-                    return_value=({"fixture": "parsed"}, {"planID": layout_id}),
+                    return_value=(plan, layout),
                 ))
             ok = driver.run_stream(io.StringIO(json.dumps(request) + "\n"), output, errors, 1)
         return ok, [json.loads(line) for line in output.getvalue().splitlines()], errors.getvalue()
@@ -181,6 +262,12 @@ class DriverTests(unittest.TestCase):
                  ("running", "inspection-required", False))
         for index, (device_state, expected, succeeds) in enumerate(cases):
             with self.subTest(device_state=device_state):
+                if device_state == "mounted_resize_verified":
+                    mutated, _events, mutation_errors = self.run_one(
+                        self.request("ios-shrink", run_id="completed-ios-mutation"),
+                        self.mutation_handler())
+                    self.assertTrue(mutated)
+                    self.assertEqual(mutation_errors, "")
                 request = self.request(
                     run_id=f"status-state-{index}", environment="ios", plan_id=PLAN_ID,
                     ssh={"alias": "root@test", "config": str(self.config)})
@@ -199,6 +286,11 @@ class DriverTests(unittest.TestCase):
                     terminal["status"], "blocked-inspection" if not succeeds else "ok")
 
     def test_status_receipt_is_stable_for_the_same_completed_observation(self):
+        mutated, _events, errors = self.run_one(
+            self.request("ios-shrink", run_id="stable-ios-mutation"),
+            self.mutation_handler())
+        self.assertTrue(mutated)
+        self.assertEqual(errors, "")
         request = self.request(
             run_id="stable-status", environment="ios", plan_id=PLAN_ID,
             ssh={"alias": "root@test", "config": str(self.config)})
@@ -211,6 +303,102 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(errors, "")
             receipts.append(events[-1]["result"]["mutationStatus"]["receipt_sha256"])
         self.assertEqual(receipts[0], receipts[1])
+
+    def test_status_requires_plan_and_attempt_bindings(self):
+        for request in (self.request(plan_id=None),
+                        self.request(dispatch_intent_sha256=None),
+                        self.request(dispatch_intent_sha256="A" * 64)):
+            request.pop("plan_id", None) if request.get("plan_id") is None else None
+            request.pop("dispatch_intent_sha256", None) if request.get(
+                "dispatch_intent_sha256") is None else None
+            with self.subTest(request=request):
+                ok, events, errors = self.run_one(request)
+                self.assertFalse(ok)
+                self.assertEqual(events[-1]["operation"], None)
+                self.assertIn("require", errors)
+
+        for operation in driver.MUTATIONS:
+            request = self.request(operation)
+            request.pop("dispatch_intent_sha256")
+            ok, events, errors = self.run_one(request, self.mutation_handler())
+            self.assertFalse(ok)
+            self.assertEqual(events[-1]["operation"], None)
+            self.assertIn("dispatch_intent_sha256", errors)
+
+    def test_status_cannot_relabel_a_persisted_mutation_attempt(self):
+        mutation = self.request("ios-shrink", run_id="bound-attempt")
+        ok, _events, errors = self.run_one(mutation, self.mutation_handler())
+        self.assertTrue(ok)
+        self.assertEqual(errors, "")
+        intent = json.loads(next(driver.STATE_ROOT.rglob("intent.json")).read_bytes())
+        terminal = json.loads(next(driver.STATE_ROOT.rglob("terminal.json")).read_bytes())
+        self.assertEqual(intent["dispatch_intent_sha256"], "d" * 64)
+        self.assertEqual(terminal["dispatch_intent_sha256"], "d" * 64)
+
+        receipts = []
+        for attempted in ("e" * 64, "f" * 64):
+            request = self.request(
+                run_id="stale-attempt", environment="ios", plan_id=PLAN_ID,
+                dispatch_intent_sha256=attempted,
+                ssh={"alias": "root@test", "config": str(self.config)})
+            with patch.object(driver, "ios_session", return_value=self.ios_status_session(
+                    ios_operation("mounted_resize_verified"))):
+                ok, events, errors = self.run_one(request)
+            self.assertFalse(ok)
+            self.assertEqual(errors, "")
+            normalized = events[-1]["result"]["mutationStatus"]
+            self.assertEqual(normalized["state"], "inspection-required")
+            self.assertEqual(normalized["dispatch_intent_sha256"], attempted)
+            self.assertEqual(normalized["mutation_count"], 1)
+            self.assertEqual(normalized["issues"], ["dispatch-intent-conflict",
+                                                    "invalid-stable-terminal"])
+            self.assertIsNone(normalized["intent_receipt_sha256"])
+            self.assertIsNone(normalized["terminal_receipt_sha256"])
+            receipts.append(normalized["receipt_sha256"])
+        self.assertNotEqual(*receipts)
+
+    def test_linux_ledger_key_ignores_irrelevant_target_bytes(self):
+        mutation = self.request("linux-apply", target_bytes=1234)
+        ok, events, errors = self.run_one(mutation, self.mutation_handler())
+        self.assertTrue(ok)
+        self.assertEqual(errors, "")
+        stable = events[-1]["ledger_key"]
+        self.assertEqual(stable, driver.mutation_key(
+            self.request("linux-apply", target_bytes=None)))
+
+        status = self.request(
+            run_id="linux-key-status", environment="local", ticket=str(self.ticket),
+            plan_id=PLAN_ID, target_bytes=None)
+        ok, events, errors = self.run_one(status)
+        self.assertFalse(ok)
+        self.assertEqual(errors, "")
+        normalized = events[-1]["result"]["mutationStatus"]
+        self.assertEqual(normalized["ledger_key"], stable)
+        self.assertNotIn("invalid-stable-intent", normalized["issues"])
+        self.assertNotIn("invalid-stable-terminal", normalized["issues"])
+
+    def test_status_rejects_wrong_ios_or_linux_plan_binding(self):
+        request = self.request(
+            environment="ios", plan_id=PLAN_ID,
+            ssh={"alias": "root@test", "config": str(self.config)})
+        with patch.object(driver, "ios_session", return_value=self.ios_status_session(
+                ios_operation("mounted_resize_verified", OTHER_PLAN_ID))):
+            ok, events, errors = self.run_one(request)
+        self.assertFalse(ok)
+        self.assertEqual(errors, "")
+        normalized = events[-1]["result"]["mutationStatus"]
+        self.assertEqual(normalized["plan_id"], PLAN_ID)
+        self.assertIn("ios-plan-id-conflict", normalized["issues"])
+
+        linux = self.request(ticket=str(self.ticket), environment="linux",
+                             run_id="wrong-linux-plan",
+                             plan_id=OTHER_PLAN_ID,
+                             ssh={"alias": "root@test", "config": str(self.config)})
+        with patch.object(driver.recovery, "run_linux") as run:
+            ok, events, errors = self.run_one(linux, ticket_plan_id=PLAN_ID)
+        self.assertFalse(ok)
+        self.assertIn("differs from the recovery ticket", errors)
+        run.assert_not_called()
 
     def test_status_requires_inspection_when_stable_intent_conflicts_with_no_request(self):
         shrink = self.request("ios-shrink")
@@ -251,29 +439,60 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(normalized["issues"], ["invalid-stable-intent"])
         self.assertRegex(normalized["observation_sha256"], r"^[0-9a-f]{64}$")
 
+    def test_linux_ledger_requires_the_qualified_recovery_revision_and_fence(self):
+        request = self.request("linux-apply")
+        ok, _events, errors = self.run_one(request, self.mutation_handler())
+        self.assertTrue(ok)
+        self.assertEqual(errors, "")
+        intent_path = next(driver.STATE_ROOT.rglob("intent.json"))
+        intent = json.loads(intent_path.read_bytes())
+        del intent["admission"]["storage_fence_sha256"]
+        intent["admission_sha256"] = driver.digest(intent["admission"])
+        intent["receipt_sha256"] = driver.digest(
+            {key: value for key, value in intent.items() if key != "receipt_sha256"})
+        driver.recovery.persist(intent_path, intent, replace=True)
+
+        status = self.request(
+            ticket=str(self.ticket), environment="local", run_id="qualified-ledger-status")
+        ok, events, errors = self.run_one(status)
+        self.assertFalse(ok)
+        self.assertEqual(errors, "")
+        normalized = events[-1]["result"]["mutationStatus"]
+        self.assertEqual(normalized["state"], "inspection-required")
+        self.assertEqual(normalized["issues"],
+                         ["invalid-stable-intent", "invalid-stable-terminal"])
+
     def test_linux_media_normalization_requires_exact_pair_hashes(self):
-        before, after = b"a" * driver.recovery.BLOCK, b"b" * driver.recovery.BLOCK
-        plan = {"before": base64.b64encode(before).decode(),
-                "after": base64.b64encode(after).decode()}
-        original = {"pair": "original", "headerSHA256": [hashlib.sha256(before).hexdigest()] * 2}
-        proposed = {"pair": "proposed", "headerSHA256": [hashlib.sha256(after).hexdigest()] * 2}
-        mixed = {"pair": "mixed", "headerSHA256": [original["headerSHA256"][0],
-                                                     proposed["headerSHA256"][0]]}
-        self.assertEqual(driver.linux_mutation_observation(plan, original), ("not-started", []))
-        self.assertEqual(driver.linux_mutation_observation(plan, proposed), ("completed", []))
-        self.assertEqual(driver.linux_mutation_observation(plan, mixed),
+        plan, layout = driver_ticket()
+        original = linux_media(plan, "original")
+        proposed = linux_media(plan, "proposed")
+        mixed = linux_media(plan, "mixed", flags=0xd7)
+        consumed_original = linux_media(plan, "original", flags=0xdf)
+        self.assertEqual(driver.linux_mutation_observation(plan, layout, original),
+                         ("not-started", []))
+        self.assertEqual(driver.linux_mutation_observation(plan, layout, proposed),
+                         ("completed", []))
+        self.assertEqual(driver.linux_mutation_observation(plan, layout, mixed),
                          ("inspection-required", ["linux-media-needs-inspection"]))
+        self.assertEqual(driver.linux_mutation_observation(plan, layout, consumed_original),
+                         ("inspection-required", ["linux-media-needs-inspection"]))
+        self.assertEqual(
+            driver.linux_mutation_observation(
+                plan, layout, {k: v for k, v in proposed.items()
+                               if k != "storageFenceSHA256"}),
+            ("inspection-required", ["unqualified-linux-recovery"]))
 
     def test_linux_status_publishes_normalized_completed_receipt(self):
-        before, after = b"a" * driver.recovery.BLOCK, b"b" * driver.recovery.BLOCK
-        plan = {"before": base64.b64encode(before).decode(),
-                "after": base64.b64encode(after).decode()}
-        layout = {"planID": PLAN_ID}
+        applied, _events, apply_errors = self.run_one(
+            self.request("linux-apply", run_id="completed-linux-mutation"),
+            self.mutation_handler())
+        self.assertTrue(applied)
+        self.assertEqual(apply_errors, "")
+        plan, _layout = driver_ticket()
         request = self.request(
             ticket=str(self.ticket), environment="linux",
             ssh={"alias": "root@test", "config": str(self.config)})
-        validated = driver.validate_request(request, 1)
-        media = {"pair": "proposed", "headerSHA256": [hashlib.sha256(after).hexdigest()] * 2}
+        media = linux_media(plan, "proposed")
 
         def identity(selected, _remote):
             value = {"environment": "linux", "source": "/run/orchard/identity.json",
@@ -281,18 +500,20 @@ class DriverTests(unittest.TestCase):
             selected["_observed_identity"] = value
             return value
 
-        output, errors = io.StringIO(), io.StringIO()
-        with patch.object(driver.recovery, "ticket_bytes", return_value=(plan, layout)), \
-                patch.object(driver, "linux_identity", side_effect=identity), \
+        with patch.object(driver, "linux_identity", side_effect=identity), \
                 patch.object(driver.recovery, "run_linux", return_value=media):
-            ok = driver.execute(validated, output, errors)
+            ok, events, errors = self.run_one(request)
         self.assertTrue(ok)
-        self.assertEqual(errors.getvalue(), "")
-        terminal = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(errors, "")
+        terminal = events[-1]
         normalized = terminal["result"]["mutationStatus"]
         self.assertEqual(normalized["state"], "completed")
         self.assertEqual(normalized["operation"], "linux-apply")
         self.assertEqual(normalized["plan_id"], PLAN_ID)
+        self.assertEqual(normalized["orchard_recovery_revision"],
+                         driver.recovery.ORCHARD_RECOVERY_REVISION)
+        self.assertEqual(normalized["storage_fence_sha256"],
+                         driver.recovery.STORAGE_FENCE_SHA256)
         self.assertRegex(normalized["receipt_sha256"], r"^[0-9a-f]{64}$")
 
     def test_local_status_with_a_ticket_requires_live_mutation_evidence(self):
@@ -587,9 +808,11 @@ class DriverTests(unittest.TestCase):
         operation = {"schemaVersion": 1, "state": "mounted_resize_verified", "planID": PLAN_ID}
         ticket = {"kind": "resize-hfs.recovery.v1", "product": "iPad2,5", "build": "13G36"}
         plan_path = self.records / OTHER_PLAN_ID / "ResizeHFS-Recovery.json"
-        saved = {"request_id": "b281f257-42fe-405c-b9b9-bb597a35c5a0", "path": plan_path,
-                 "ticket_sha256": "3" * 64, "layout": {"planID": OTHER_PLAN_ID},
+        layout = {"planID": OTHER_PLAN_ID}
+        material = {"scope": "recovery_ticket_material"}
+        saved = {"path": plan_path, "ticket_sha256": "3" * 64, "layout": layout,
                  "ticket": ticket}
+        acknowledged = {**operation, "acknowledged": True}
 
         class Session:
             directory = self.records
@@ -606,19 +829,20 @@ class DriverTests(unittest.TestCase):
         manager.__exit__.return_value = False
         calls = []
         with patch.object(driver, "ios_session", return_value=manager), \
-                patch.object(driver.recovery_export, "receive_export",
-                             side_effect=[(None, identity, operation), (b"export", identity, operation)]) as receive, \
-                patch.object(driver.recovery_export, "save_driver_export",
+                patch.object(driver.recovery_export, "receive_policy_ticket",
+                             return_value=(b"ticket", ticket, layout, identity,
+                                           operation, material)) as receive, \
+                patch.object(driver.recovery_export, "save_policy_ticket",
                              side_effect=lambda *args: calls.append("save") or saved), \
-                patch.object(driver.recovery_export, "acknowledge",
-                             side_effect=lambda *args, **kwargs: calls.append("ack")) as acknowledge:
+                patch.object(driver.recovery_export, "acknowledge_policy_ticket",
+                             side_effect=lambda *args, **kwargs:
+                             calls.append("ack") or acknowledged) as acknowledge:
             first_ok, first_events, first_errors = self.run_one(request)
             second_ok, second_events, second_errors = self.run_one(request)
         self.assertTrue(first_ok)
         self.assertTrue(second_ok)
         self.assertEqual(first_errors + second_errors, "")
-        self.assertEqual(first_events[-1]["status"], "needs-action")
-        self.assertEqual(first_events[-1]["needs_action"], "export-ticket")
+        self.assertEqual(first_events[-1]["status"], "ok")
         self.assertEqual(second_events[-1]["status"], "ok")
         result = second_events[-1]["result"]
         self.assertEqual(result["path"], str(plan_path))
@@ -626,10 +850,13 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(result["recoveryPlanID"], OTHER_PLAN_ID)
         self.assertEqual(result["ticketKind"], "resize-hfs.recovery.v1")
         self.assertEqual((result["product"], result["build"]), ("iPad2,5", "13G36"))
-        self.assertEqual(calls, ["save", "ack"])
+        self.assertEqual(result["resizePlanID"], PLAN_ID)
+        self.assertEqual(result["ticketPolicy"], driver.TICKET_POLICY)
+        self.assertEqual(result["source"], "recovery-ticket-bound")
+        self.assertEqual(calls, ["save", "ack", "save", "ack"])
         self.assertEqual(receive.call_count, 2)
-        acknowledge.assert_called_once_with(
-            session, saved["request_id"], plan_path, evidence=saved, target_ecid=ECID_TEXT)
+        self.assertEqual(acknowledge.call_count, 2)
+        acknowledge.assert_called_with(session, request["target"], PLAN_ID, 40 << 30)
         terminal = json.loads(next(self.records.rglob("ios-collect-ticket.terminal.json")).read_bytes())
         self.assertEqual(terminal["status"], "ok")
         self.assertEqual(terminal["result"], result)
@@ -638,7 +865,9 @@ class DriverTests(unittest.TestCase):
         request = self.request("ios-collect-ticket")
         identity = {"schemaVersion": 1, "scope": "device_identity", "productType": "iPad2,5",
                     "buildVersion": "13G36", "ecid": ECID_TEXT}
-        operation = {"schemaVersion": 1, "state": "running", "planID": PLAN_ID}
+        operation = {"schemaVersion": 1, "state": "mounted_resize_verified", "planID": PLAN_ID}
+        ticket = {"kind": "resize-hfs.recovery.v1", "product": "iPad2,5", "build": "13G36"}
+        layout = {"planID": OTHER_PLAN_ID}
 
         class Session:
             def bounded(self, command, _limit, _operation, timeout=20):
@@ -652,11 +881,12 @@ class DriverTests(unittest.TestCase):
         manager.__enter__.return_value = Session()
         manager.__exit__.return_value = False
         with patch.object(driver, "ios_session", return_value=manager), \
-                patch.object(driver.recovery_export, "receive_export",
-                             return_value=(b"export", identity, operation)), \
-                patch.object(driver.recovery_export, "save_driver_export",
+                patch.object(driver.recovery_export, "receive_policy_ticket",
+                             return_value=(b"ticket", ticket, layout, identity,
+                                           operation, {"scope": "recovery_ticket_material"})), \
+                patch.object(driver.recovery_export, "save_policy_ticket",
                              side_effect=OSError("injected persistence failure")), \
-                patch.object(driver.recovery_export, "acknowledge") as acknowledge:
+                patch.object(driver.recovery_export, "acknowledge_policy_ticket") as acknowledge:
             ok, events, errors = self.run_one(request)
         self.assertFalse(ok)
         self.assertIn("injected persistence failure", errors)
@@ -739,14 +969,48 @@ class DriverTests(unittest.TestCase):
                 remote = MagicMock()
                 remote.command.return_value = raw
                 gate = MagicMock()
+                plan, layout = driver_ticket()
                 with patch.object(driver.recovery, "ticket_bytes",
-                                  return_value=({}, {"planID": PLAN_ID})), \
+                                  return_value=(plan, layout)), \
                         patch.object(driver, "remote_for", return_value=remote), \
                         patch.object(driver.recovery, "admit_apply") as admit, \
                         self.assertRaises(driver.ProtocolError):
                     driver.linux_apply(request, gate)
                 admit.assert_not_called()
                 gate.assert_not_called()
+
+    def test_linux_apply_binds_the_qualified_recovery_and_fence(self):
+        request = driver.validate_request(self.request("linux-apply"), 1)
+        plan, layout = driver_ticket()
+        proof, preflight, worker = {"fixture": "proof"}, linux_media(plan, "original"), b"worker"
+        identity = {"environment": "linux", "source": "/run/orchard/identity.json",
+                    "profile": "p105ap", "ecid": ECID_TEXT, "boot_id": BOOT_ID}
+        result = {"pair": "proposed",
+                  "orchardRecoveryRevision": driver.recovery.ORCHARD_RECOVERY_REVISION,
+                  "storageFenceSHA256": driver.recovery.STORAGE_FENCE_SHA256}
+        remote, gate = MagicMock(), MagicMock()
+
+        def identify(selected, _remote):
+            selected["_observed_identity"] = identity
+            return identity
+
+        with patch.object(driver.recovery, "ticket_bytes", return_value=(plan, layout)), \
+             patch.object(driver, "remote_for", return_value=remote), \
+             patch.object(driver, "linux_identity", side_effect=identify), \
+             patch.object(driver.recovery, "admit_apply",
+                          return_value=(proof, preflight, worker)), \
+             patch.object(driver.recovery, "revalidate_apply", return_value=preflight), \
+             patch.object(driver.recovery, "dispatch_apply", return_value=result) as dispatch:
+            outcome = driver.linux_apply(request, gate)
+        self.assertEqual(outcome.value, result)
+        self.assertEqual(request["_admission"]["orchard_recovery_revision"],
+                         driver.recovery.ORCHARD_RECOVERY_REVISION)
+        self.assertEqual(request["_admission"]["storage_fence_sha256"],
+                         driver.recovery.STORAGE_FENCE_SHA256)
+        gate.assert_called_once_with()
+        self.assertEqual(dispatch.call_args.args[-2],
+                         {"profile": "p105ap", "ecid": ECID, "boot_id": BOOT_ID})
+        self.assertEqual(dispatch.call_args.args[-1], preflight)
 
     def test_identity_parsers_require_one_exact_unit_bound_record(self):
         request = {"target": self.request()["target"]}
@@ -869,6 +1133,51 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(terminal["result"], {"planID": PLAN_ID})
         saved = next(self.records.rglob("linux-apply.terminal.json"))
         self.assertEqual(json.loads(saved.read_bytes()), terminal)
+
+    def test_linux_update_inspection_is_preserved_in_the_stable_terminal(self):
+        request = self.request("linux-apply")
+        plan, _layout = driver_ticket()
+        fresh = linux_media(plan, "original")
+        failure = linux_media(plan, "mixed", flags=0xd7)
+        failure["kernelUpdate"] = {
+            "ioctl": "APPLE_SFTL_IOC_UPDATE_LWVM",
+            "ioctlNumber": driver.recovery.APPLE_SFTL_IOC_UPDATE_LWVM,
+            "dispatchCount": 1,
+            "outcome": "inspection-required",
+            "errno": 5,
+            "dispatchError": "ioctl-error",
+            "requestSHA256": fresh["updateRequestSHA256"],
+            "admittedCapabilitiesSHA256": fresh["updateCapabilitiesSHA256"],
+            "postErrorCapabilitiesSHA256": failure["updateCapabilitiesSHA256"],
+            "available": False,
+            "consumed": True,
+            "pair": "mixed",
+            "headerSHA256": failure["headerSHA256"],
+            "part0ReadOnly": True,
+            "inspectionErrors": [],
+        }
+        identity = {"profile": "p105ap", "ecid": ECID_TEXT, "boot_id": BOOT_ID}
+        with patch.object(driver.recovery, "checked_linux_transition"), \
+             patch.object(driver, "remote_for", return_value=object()), \
+             patch.object(driver, "linux_identity", return_value=identity), \
+             patch.object(driver.recovery, "admit_apply",
+                          return_value=({}, {"result": fresh}, b"worker")), \
+             patch.object(driver.recovery, "revalidate_apply", return_value=fresh), \
+             patch.object(driver.recovery, "dispatch_apply",
+                          side_effect=driver.recovery.UpdateInspectionRequired(failure)) as apply:
+            ok, events, errors = self.run_one(request)
+
+        self.assertFalse(ok)
+        self.assertEqual(errors, "")
+        apply.assert_called_once()
+        terminal = events[-1]
+        self.assertEqual(terminal["status"], "blocked-inspection")
+        self.assertEqual(terminal["needs_action"], "inspect-media")
+        self.assertEqual(terminal["mutation_count"], 1)
+        self.assertEqual(terminal["dispatch_state"], "reported")
+        self.assertEqual(terminal["result"], failure)
+        stable = next((self.root / "state").rglob("terminal.json"))
+        self.assertEqual(json.loads(stable.read_bytes()), terminal)
 
     def test_concurrent_status_keeps_the_newest_serial_observation(self):
         request = self.request()

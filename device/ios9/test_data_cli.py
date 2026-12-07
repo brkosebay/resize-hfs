@@ -16,11 +16,22 @@ SOURCE = 60_701_716_480
 TARGET = 40 << 30
 
 
-def bundle(size):
-    table = (FIXTURE / "lwvm-primary.bin").read_bytes()
+def table(qualified=True):
+    value = bytearray((FIXTURE / "lwvm-primary.bin").read_bytes())
+    if qualified:
+        for descriptor in (0x200, 0x280):
+            begin, end = struct.unpack_from("<QQ", value, descriptor + 32)
+            struct.pack_into("<QQ", value, descriptor + 32, begin + 20480, end + 20480)
+        value[44:48] = bytes(4)
+        struct.pack_into("<I", value, 44, zlib.crc32(value))
+    return bytes(value)
+
+
+def bundle(size, qualified=True):
+    layout = table(qualified)
     hfs = bytearray((FIXTURE / "hfs-primary.bin").read_bytes())
     struct.pack_into(">I", hfs, 44, size // 4096)
-    return table * 2 + hfs * 3
+    return layout * 2 + hfs * 3
 
 
 class DataCLI(unittest.TestCase):
@@ -216,6 +227,46 @@ class DataCLI(unittest.TestCase):
                 break
             time.sleep(.015)
         self.assertGreaterEqual((self.work / "calls").read_text().count("call\n"), 1)
+
+    def test_bound_recovery_ticket_is_allocated_stable_and_policy_exact(self):
+        token = self.session("plan", TARGET)["planID"]
+        self.session("apply", TARGET, token)
+        args = ("recovery-ticket-bound", token, "123456789abc", "linux", "0", str(TARGET))
+        first = self.invoke(*args).stdout
+        self.assertEqual(self.invoke(*args, mode="full").stdout, first)
+        verified_raw, material_raw = first.splitlines()
+        verified, material = json.loads(verified_raw), json.loads(material_raw)
+        self.assertEqual(verified["planID"], token)
+        self.assertEqual(material["scope"], "recovery_ticket_material")
+        self.assertEqual((material["product"], material["build"], material["ecid"]),
+                         ("iPad2,5", "13G36", "0x123456789abc"))
+        self.assertEqual((material["resizePlanID"], material["space"],
+                          material["replaceFollowing"]), (token, "linux", False))
+        self.assertEqual((material["linuxBytes"], material["mappedChunks"]),
+                         (17_752_043_520, 265))
+        before, after = bytes.fromhex(material["beforeHex"]), bytes.fromhex(material["afterHex"])
+        self.assertEqual(before, bundle(TARGET)[:4096])
+        self.assertEqual(struct.unpack_from("<I", after, 40)[0], 3)
+        linux_begin, linux_end = struct.unpack_from("<QQ", after, 0x200 + 2 * 128 + 32)
+        old_data_end = struct.unpack_from("<Q", before, 0x200 + 128 + 40)[0]
+        self.assertEqual((linux_begin, linux_end),
+                         (struct.unpack_from("<Q", after, 0x200 + 128 + 40)[0],
+                          old_data_end))
+        words = struct.unpack_from("<1024H", after, 0x800)
+        self.assertEqual(sum(word >> 12 == 2 for word in words), 265)
+        calls = (self.work / "calls").read_text()
+        for rejected in (("123456789abd", "linux", "0"),
+                         ("123456789abc", "free", "0"),
+                         ("123456789abc", "linux", "1")):
+            with self.subTest(rejected=rejected):
+                self.invoke("recovery-ticket-bound", token, *rejected, str(TARGET), success=False)
+        self.invoke("recovery-ticket-bound", "0" * 64, "123456789abc", "linux", "0",
+                    str(TARGET), success=False)
+        qualified = (self.work / "source").read_bytes()
+        (self.work / "source").write_bytes(bundle(SOURCE, qualified=False))
+        self.invoke(*args, success=False)
+        (self.work / "source").write_bytes(qualified)
+        self.assertEqual((self.work / "calls").read_text(), calls)
 
     def test_identity_command_binds_ecid_before_opening_data(self):
         identity = json.loads(self.invoke("identity").stdout)
