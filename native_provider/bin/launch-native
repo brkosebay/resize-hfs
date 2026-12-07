@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Describe the P105 native-recovery handoff owned by Orchard Tools."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+
+DESCRIPTION = {
+    "kind": "resize-hfs.native-launcher-description.v1",
+    "schema": 1,
+    "route": {"name": "p105-resize-native", "protocol": 1},
+    "automatic_retry": False,
+    "device_dispatcher": "Orchard Tools coordinator",
+    "materialization_kind": "resize-hfs.native-materialization.v1",
+    "input_members": {
+        "ios_kloader": "inputs/kloader",
+        "ibss_raw": "inputs/iBSS.raw",
+        "ibec_raw": "inputs/iBEC.raw",
+        "ramdisk": "inputs/ramdisk.dmg",
+        "devicetree_img3": "inputs/devicetree.img3",
+        "kernelcache_img3": "inputs/kernelcache.img3",
+        "recovery_marker": "inputs/recovery-marker",
+    },
+    "operations": [
+        "stage-ios",
+        "enter-kdfu",
+        "send-ibec",
+        "observe-ibec",
+        "load-ramdisk",
+        "load-devicetree",
+        "load-kernelcache",
+        "prepare-bootx",
+        "bootx",
+        "verify-native",
+    ],
+    "transition_call_budget": 1,
+    "success_receipt": "resize-hfs.native-launch-terminal.v1",
+}
+
+
+def canonical(value: object) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--describe", action="store_true", required=True)
+    arguments = parser.parse_args()
+    if not arguments.describe:
+        return 2
+    sys.stdout.buffer.write(canonical(DESCRIPTION))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
