@@ -22,6 +22,8 @@ import usbmux
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "device/ios9"
 INSTALLED = "/private/var/root/resize-hfs"
+UI_CLI = "/usr/libexec/resize-hfs-cli"
+UI_PACKAGE = ROOT / ".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb"
 READER_SHA256 = "f32d4d7f8bd998d88c38106c864976ac847d1437c2efd28af915a77e85bfee9a"
 DATA_BINARY = NATIVE / ".build/resize-hfs"
 QUALIFIED_DATA_SHA256 = "94c2dd8328049ad229154756e867cfb0548b6237025d8340a409656111b8468e"
@@ -44,6 +46,13 @@ def data_binary():
     if hashlib.sha256(archived.read_bytes()).hexdigest() != QUALIFIED_DATA_SHA256:
         raise ValueError("The archived Data CLI differs from the hardware-verified build.")
     return archived
+
+
+def mounted_reader():
+    reader = NATIVE / "qualified/resize-hfs-device"
+    if hashlib.sha256(reader.read_bytes()).hexdigest() != READER_SHA256:
+        raise ValueError("The archived mounted-volume reader has changed.")
+    return reader
 
 
 class Session:
@@ -153,6 +162,58 @@ def install(session, binary):
     if (final.get("productType"), final.get("buildVersion")) != ("iPad2,5", "13G36"):
         raise ValueError("The installed CLI did not identify the expected iPad on readback.")
     print(json.dumps({"installed": INSTALLED, "sha256": expected, "inspection": final}, indent=2), flush=True)
+
+
+def install_ui(session):
+    package = UI_PACKAGE
+    if not package.is_file():
+        raise ValueError("Build the ARMv7 package with python3 App/package.py first.")
+    # The mounted-only probe works on a fresh installation and leaves any
+    # earlier command-line helper at its existing path.
+    base = "/private/var/root/resize-hfs-ui-" + secrets.token_hex(12)
+    reader, staged = base + ".probe", base + ".deb"
+    received = session.directory / "received"
+    cleanup_pending = False
+    try:
+        local_reader = mounted_reader()
+        session.sftp(f"put {sftp_path(local_reader)} {reader}\nchmod 700 {reader}\nget {reader} {received}\n")
+        if hashlib.sha256(received.read_bytes()).hexdigest() != READER_SHA256:
+            raise ValueError("The mounted-volume probe differs on USB readback.")
+        report = json.loads(session.command(reader + " inspect", capture_output=True).stdout)
+        if (report.get("scope") != "mounted_geometry" or
+                any(report.get(name, {}).get("filesystemType") != "hfs" for name in ("system", "data"))):
+            raise ValueError("Resize HFS needs mounted HFS System and Data volumes.")
+        if (report.get("productType"), report.get("buildVersion")) != ("iPad2,5", "13G36"):
+            # The UIKit package can also inspect older ARM devices. The installed worker
+            # independently checks its P105 write profile on every resize request.
+            cpu = session.command("/usr/sbin/sysctl -n hw.cputype kern.osrelease",
+                                  capture_output=True).stdout.decode("ascii").splitlines()
+            if len(cpu) != 2 or cpu[0] != "12" or not re.fullmatch(r"(15|16)\.[0-9]+\.[0-9]+", cpu[1]):
+                raise ValueError("The UI package requires a 32-bit ARM device running iOS 9 or 10.")
+        session.sftp(f"put {sftp_path(package)} {staged}\nget {staged} {received}\n")
+        if hashlib.sha256(received.read_bytes()).digest() != hashlib.sha256(package.read_bytes()).digest():
+            raise ValueError("Package readback differs from the signed local build.")
+        session.command("/usr/bin/dpkg -i " + staged)
+        installed = json.loads(session.command(UI_CLI + " inspect", capture_output=True).stdout)
+        if any(installed.get(k) != report[k] for k in ("scope", "productType", "buildVersion")) or any(
+                installed.get("data", {}).get(k) != report["data"][k] for k in ("bsdName", "filesystemBytes", "providerBytes")):
+            raise ValueError("Storage inspection after installation differs from the mounted-volume probe.")
+        data = installed["data"]
+        free, available = data.get("filesystemFreeBytes"), data.get("filesystemAvailableBytes")
+        if type(free) is not int or type(available) is not int or not 0 <= available <= free <= data["filesystemBytes"]:
+            raise ValueError("The installed helper did not report valid available HFS space.")
+    finally:
+        try:
+            session.sftp(f"-rm {staged}\n-rm {reader}\n")
+        except (OSError, subprocess.SubprocessError):
+            cleanup_pending = True
+            print(f"USB cleanup pending for {staged} and {reader}.", file=sys.stderr)
+    result = {"app":"ca.resize-hfs.app", "packageSHA256":hashlib.sha256(package.read_bytes()).hexdigest(),
+              "inspection":installed}
+    if cleanup_pending:
+        result["stagedFilesPendingCleanup"] = [staged, reader]
+    print(json.dumps(result, indent=2))
+    return result
 
 
 def native_json(session, args):
@@ -325,7 +386,16 @@ def main():
     parser.add_argument("--udid", help="select among multiple USB devices")
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("login", help="open a private, reusable USB SSH session from your terminal")
+    sub.add_parser("install-ui", help="install the signed ARMv7 app and its local helper")
     sub.add_parser("receive-exports", help="receive recovery plans in this terminal using a USB login")
+    interactive = sub.add_parser("session", help="read or control the same operation as the installed app")
+    commands = interactive.add_subparsers(dest="command", required=True)
+    for name in ("plan", "start", "status", "stop", "verify", "result", "done"):
+        part = commands.add_parser(name)
+        if name in ("plan", "start"):
+            part.add_argument("size", type=int, metavar="BYTES")
+        if name in ("start", "stop", "verify", "result", "done"):
+            part.add_argument("plan_id", metavar="PLAN_ID")
     sub.add_parser("install-reader", help="install the archived device-tested inspection CLI")
     sub.add_parser("install", help="install the local build or archived hardware-tested resize CLI")
     sub.add_parser("prepare", help="install the resize CLI and save an independently checked Data plan")
@@ -345,14 +415,22 @@ def main():
         return
     if hasattr(args, "plan_id") and not re.fullmatch(r"[0-9a-f]{64}", args.plan_id):
         parser.error("PLAN_ID must be the 64-digit ID printed by plan.")
+    if hasattr(args, "size") and not 0 < args.size <= 64_000_000_000:
+        parser.error("BYTES must be a positive capacity within the P105 disk.")
     if args.action in ("prepare", "test-resize", "plan", "apply", "verify") and not HOST_CLI.is_file():
         parser.error("Build the host CLI with swift build --product resize-hfs first.")
     with connection(args.udid) as session:
-        if args.action == "install-reader":
-            path = NATIVE / "qualified/resize-hfs-device"
-            if hashlib.sha256(path.read_bytes()).hexdigest() != READER_SHA256:
-                raise ValueError("The archived reader has changed.")
-            install(session, path)
+        if args.action == "install-ui":
+            install_ui(session)
+        elif args.action == "session":
+            argv = [UI_CLI, "session", args.command]
+            if hasattr(args, "size"):
+                argv.append(str(args.size))
+            if hasattr(args, "plan_id"):
+                argv.append(args.plan_id)
+            session.command(shlex.join(argv))
+        elif args.action == "install-reader":
+            install(session, mounted_reader())
         elif args.action in ("install", "prepare"):
             install(session, data_binary())
             if args.action == "prepare":

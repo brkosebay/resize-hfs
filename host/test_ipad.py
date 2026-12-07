@@ -14,6 +14,84 @@ from unittest.mock import patch
 import ipad
 
 
+class AppInstallerTests(unittest.TestCase):
+    def test_fresh_device_uses_temporary_probe_before_dpkg(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            package = directory / "ui.deb"
+            package.write_bytes(b"fixture package")
+            commands, staged = [], {}
+            report = dict(scope="mounted_geometry", productType="iPad2,5", buildVersion="13G36",
+                          system=dict(filesystemType="hfs"),
+                          data=dict(filesystemType="hfs", bsdName="disk0s1s2", filesystemBytes=ipad.TARGET,
+                                    providerBytes=ipad.SOURCE, filesystemFreeBytes=8192))
+            class FreshDevice:
+                platform = b"12\n15.6.0\n"
+                available = 4096
+                lose_cleanup = False
+                def sftp(self, batch):
+                    if self.lose_cleanup and batch.startswith("-rm "):
+                        raise OSError("USB disconnected")
+                    for line in batch.splitlines():
+                        action, *args = shlex.split(line)
+                        if action == "put":
+                            staged[args[1]] = Path(args[0]).read_bytes()
+                        elif action == "get":
+                            Path(args[1]).write_bytes(staged[args[0]])
+                        elif action == "-rm":
+                            staged.pop(args[0], None)
+                        elif action != "chmod":
+                            raise AssertionError(line)
+                def command(self, cmd, **kwargs):
+                    commands.append(cmd)
+                    observed = report
+                    if cmd == ipad.UI_CLI + " inspect":
+                        observed = {**report, "data":{**report["data"], "filesystemAvailableBytes":self.available}}
+                    out = self.platform if cmd.startswith("/usr/sbin/sysctl ") else json.dumps(observed).encode()
+                    return subprocess.CompletedProcess([], 0, stdout=out)
+            usb = FreshDevice()
+            usb.directory = directory
+            with patch.object(ipad, "UI_PACKAGE", package), contextlib.redirect_stdout(io.StringIO()):
+                ipad.install_ui(usb)
+                self.assertTrue(commands[0].endswith(".probe inspect"))
+                self.assertTrue(commands[1].startswith("/usr/bin/dpkg -i "))
+                self.assertEqual(commands[2], ipad.UI_CLI + " inspect")
+                self.assertEqual(staged, {})
+                usb.lose_cleanup = True
+                with contextlib.redirect_stderr(io.StringIO()):
+                    result = ipad.install_ui(usb)
+                    self.assertEqual(set(result["stagedFilesPendingCleanup"]), set(staged))
+                    usb.available = None
+                    with self.assertRaisesRegex(ValueError, "available HFS space"):
+                        ipad.install_ui(usb)
+                usb.lose_cleanup = False
+                staged.clear()
+                for available in (None, 8193):
+                    usb.available = available
+                    with self.assertRaisesRegex(ValueError, "available HFS space"):
+                        ipad.install_ui(usb)
+                    self.assertEqual(staged, {})
+                usb.available = 4096
+                report["productType"] = "iPad3,1"
+                commands.clear()
+                ipad.install_ui(usb)
+                self.assertIn("hw.cputype",commands[1])
+                self.assertTrue(commands[2].startswith("/usr/bin/dpkg -i "))
+                for platform in (b"16777228\n15.6.0\n", b"12\n14.0.0\n"):
+                    usb.platform = platform
+                    commands.clear()
+                    with self.assertRaisesRegex(ValueError,"32-bit ARM"):
+                        ipad.install_ui(usb)
+                    self.assertEqual(len(commands),2)
+                    self.assertEqual(staged,{})
+                commands.clear()
+                report["data"]["filesystemType"] = "apfs"
+                with self.assertRaisesRegex(ValueError,"mounted HFS"):
+                    ipad.install_ui(usb)
+                self.assertEqual(len(commands), 1)
+                self.assertEqual(staged, {})
+
+
 class FixtureSSH:
     def __init__(self, directory, binary):
         self.directory = directory

@@ -49,7 +49,7 @@ jobs:
         run: |
           /bin/sh device/ios9/build-capabilities.sh
           /bin/sh device/ios9/build-mounted.sh
-          /bin/sh device/ios9/build-data.sh
+          python3 App/package.py
           python -m unittest discover -s device/ios9 -v
   linux-swift:
     runs-on: ubuntu-24.04

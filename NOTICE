@@ -10,6 +10,10 @@ and openiBoot are GPL research references. Their implementations and Apple
 firmware are not included in this repository. Source notes record the
 boundaries of the imported Swift fixtures and their assumptions.
 
-host/usbmux.py is adapted from OrchardLinux/resize-apfs, scripts/usbmux.py.
+host/usbmux.py, App/Icon.png and App/LaunchScreen.storyboard use work
+from OrchardLinux/resize-apfs.
 Copyright (c) 2026 Resize APFS contributors. Distributed under the MIT
 permission notice and warranty disclaimer in LICENSE.
+
+JetBrains Mono is copyright 2020 The JetBrains Mono Project Authors.
+App/Fonts/OFL.txt contains the SIL Open Font License, version 1.1.

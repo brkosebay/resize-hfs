@@ -1,0 +1,15 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ armv7-ios ]
+install-name: '/System/Library/Frameworks/UIKit.framework/UIKit'
+exports:
+  - targets: [ armv7-ios ]
+    symbols: [ _UIApplicationMain, _UIRectFill, _UIAccessibilityPostNotification, _UIAccessibilityScreenChangedNotification, _UIAccessibilityTraitSelected,
+               _UIApplicationDidBecomeActiveNotification, _UIApplicationDidEnterBackgroundNotification, _UIContentSizeCategoryDidChangeNotification, _UIFontTextStyleBody,
+               _UIKeyboardFrameEndUserInfoKey, _UIKeyboardWillChangeFrameNotification ]
+    objc-classes: [ UIActivityViewController, UIActivityIndicatorView, UIAlertAction, UIAlertController, UIBarButtonItem,
+               UIButton, UIColor, UIFont, UIImage,
+               UIImageView, UILabel, UIProgressView, UIResponder, UIScreen,
+               UIScrollView, UISlider, UIStackView, UITextField,
+               UIToolbar, UIView, UIViewController, UIWindow ]
+...

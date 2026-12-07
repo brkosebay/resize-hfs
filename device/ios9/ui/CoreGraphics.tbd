@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ armv7-ios ]
+install-name: '/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics'
+exports:
+  - targets: [ armv7-ios ]
+    symbols: [ _CGPointZero, _CGRectGetMaxY, _CGRectGetMidY, _CGRectGetMinY, _CGRectZero ]
+...
