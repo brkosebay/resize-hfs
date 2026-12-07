@@ -2,6 +2,7 @@
 """The Orchard release bundle works outside its source checkout."""
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,11 +26,32 @@ def tar_blob(files):
     data = io.BytesIO()
     with gzip.GzipFile(filename="", fileobj=data, mode="wb", mtime=0) as compressed, \
             tarfile.open(fileobj=compressed, mode="w|", format=tarfile.USTAR_FORMAT) as archive:
-        for name, content, mode in files:
+        directories = {directory for item in files for directory in Path(item[0]).parents
+                       if directory != Path(".")}
+        for directory in sorted(directories):
+            entry = tarfile.TarInfo("./" + str(directory) + "/")
+            entry.type = tarfile.DIRTYPE
+            entry.mode = 0o755
+            entry.uid = entry.gid = entry.mtime = 0
+            entry.uname, entry.gname = "root", "wheel"
+            archive.addfile(entry)
+        for item in files:
+            name, content, mode = item[:3]
+            kind = item[3] if len(item) == 4 else "file"
             entry = tarfile.TarInfo("./" + name)
-            entry.mode, entry.size, entry.mtime = mode, len(content), 0
+            entry.mode, entry.mtime = mode, 0
             entry.uid = entry.gid = 0
-            archive.addfile(entry, io.BytesIO(content))
+            entry.uname, entry.gname = "root", "wheel"
+            if kind == "symlink":
+                entry.type = tarfile.SYMTYPE
+                entry.linkname = "../../outside"
+                archive.addfile(entry)
+            elif kind == "fifo":
+                entry.type = tarfile.FIFOTYPE
+                archive.addfile(entry)
+            else:
+                entry.size = len(content)
+                archive.addfile(entry, io.BytesIO(content))
     return data.getvalue()
 
 
@@ -42,14 +65,49 @@ def ar_blob(members):
     return bytes(result)
 
 
-def fake_ios_package():
+DATA_FILE_MODES = {
+    "Applications/ResizeHFS.app/Fonts/JetBrainsMono-Regular.ttf": 0o644,
+    "Applications/ResizeHFS.app/Fonts/JetBrainsMono-SemiBold.ttf": 0o644,
+    "Applications/ResizeHFS.app/Fonts/OFL.txt": 0o644,
+    "Applications/ResizeHFS.app/Icon-60@2x.png": 0o644,
+    "Applications/ResizeHFS.app/Icon-76.png": 0o644,
+    "Applications/ResizeHFS.app/Icon-76@2x.png": 0o644,
+    "Applications/ResizeHFS.app/Icon.png": 0o644,
+    "Applications/ResizeHFS.app/Info.plist": 0o644,
+    "Applications/ResizeHFS.app/LaunchScreen.storyboardc/01J-lp-oVM-view-Ze5-6b-2t3.nib": 0o644,
+    "Applications/ResizeHFS.app/LaunchScreen.storyboardc/Info.plist": 0o644,
+    "Applications/ResizeHFS.app/LaunchScreen.storyboardc/UIViewController-01J-lp-oVM.nib": 0o644,
+    "Applications/ResizeHFS.app/ResizeHFS": 0o755,
+    "Applications/ResizeHFS.app/_CodeSignature/CodeResources": 0o644,
+    "usr/libexec/resize-hfs-bridge": 0o755,
+    "usr/libexec/resize-hfs-cli": 0o700,
+    "Library/LaunchDaemons/ca.resize-hfs.storage.plist": 0o644,
+    "usr/share/doc/ca.resize-hfs.app/LICENSE": 0o644,
+    "usr/share/doc/ca.resize-hfs.app/NOTICE": 0o644,
+}
+
+
+def valid_data_files():
+    result = []
+    for name, mode in DATA_FILE_MODES.items():
+        content = ("fixture:" + name).encode()
+        if name == "usr/libexec/resize-hfs-cli":
+            content = b"test-ios-worker start-bound identity-bound\n"
+        result.append((name, content, mode))
+    return result
+
+
+def valid_control_files():
     control = b"Package: ca.resize-hfs.app\nVersion: 0.1\nArchitecture: iphoneos-arm\n"
-    control_tar = tar_blob([("control", control, 0o644)])
-    data_tar = tar_blob([
-        ("usr/libexec/resize-hfs-cli", b"test-ios-worker start-bound identity-bound\n", 0o700),
-        ("usr/libexec/resize-hfs-bridge", b"test-ios-bridge\n", 0o755),
-        ("Library/LaunchDaemons/ca.resize-hfs.storage.plist", b"<plist/>\n", 0o644),
-    ])
+    return [
+        ("control", control, 0o644), ("postinst", b"#!/bin/sh\n", 0o755),
+        ("prerm", b"#!/bin/sh\n", 0o755), ("postrm", b"#!/bin/sh\n", 0o755),
+    ]
+
+
+def fake_ios_package(data_files=None, control_files=None):
+    control_tar = tar_blob(valid_control_files() if control_files is None else control_files)
+    data_tar = tar_blob(valid_data_files() if data_files is None else data_files)
     return ar_blob([("debian-binary", b"2.0\n"), ("control.tar.gz", control_tar),
                     ("data.tar.gz", data_tar)])
 
@@ -100,6 +158,16 @@ class OrchardBundle(unittest.TestCase):
         return subprocess.run([root / "driver/resize-hfs", "driver", "--protocol", "1", "--request", "-"],
                               input=payload, capture_output=True, env=environment,
                               cwd=self.directory, timeout=20)
+
+    def package_result(self, blob, name, archive_url=None, environment=None):
+        package = self.directory / (name + ".deb")
+        package.write_bytes(blob)
+        release_root = self.directory / (name + "-release")
+        result = subprocess.run([
+            sys.executable, "-B", PACKAGER, "--release-root", release_root,
+            "--archive-url", archive_url or self.archive_url, "--ios-package", package,
+        ], capture_output=True, cwd=self.directory, env=environment, timeout=30)
+        return result, release_root
 
     def test_archive_is_reproducible(self):
         self.assertEqual(hashlib.sha256(self.first.read_bytes()).digest(),
@@ -185,12 +253,114 @@ class OrchardBundle(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(invalid_url_root.exists())
 
+    def test_debian_tar_rejects_extra_traversal_symlink_duplicate_and_wrong_mode(self):
+        cases = {}
+        files = valid_data_files()
+        cases["extra"] = files + [("usr/libexec/unexpected", b"x", 0o755)]
+        cases["traversal"] = files + [("../escape", b"x", 0o644)]
+        cases["duplicate"] = files + [files[0]]
+        cases["wrong-mode"] = [
+            (name, content, 0o777 if name == "usr/libexec/resize-hfs-cli" else mode)
+            for name, content, mode in files
+        ]
+        cases["symlink"] = [
+            (name, content, mode, "symlink") if name == "usr/libexec/resize-hfs-cli"
+            else (name, content, mode)
+            for name, content, mode in files
+        ]
+        cases["fifo"] = [
+            (name, content, mode, "fifo") if name == "usr/libexec/resize-hfs-cli"
+            else (name, content, mode)
+            for name, content, mode in files
+        ]
+        for name, malicious in cases.items():
+            with self.subTest(name=name):
+                result, release_root = self.package_result(fake_ios_package(malicious), "bad-" + name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"iOS package", result.stderr)
+                parent = release_root / "orchard-driver"
+                self.assertFalse(parent.exists() and any(
+                    path.name != ".orchard-driver-release.lock" for path in parent.iterdir()))
+        control = valid_control_files() + [("unexpected", b"x", 0o644)]
+        result, release_root = self.package_result(
+            fake_ios_package(control_files=control), "bad-control-extra")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"unexpected control path", result.stderr)
+
+    def test_packager_ignores_ambient_git_repository_and_object_environment(self):
+        environment = dict(os.environ)
+        environment.update({
+            "GIT_DIR": "/does/not/exist",
+            "GIT_WORK_TREE": "/private/tmp/not-the-resize-worktree",
+            "GIT_OBJECT_DIRECTORY": "/does/not/exist/objects",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/does/not/exist/alternates",
+            "GIT_CONFIG_GLOBAL": "/does/not/exist/config",
+            "GIT_CONFIG_SYSTEM": "/does/not/exist/system-config",
+        })
+        result, release_root = self.package_result(
+            fake_ios_package(), "ambient-git", environment=environment)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertTrue((release_root / "orchard-driver" / self.revision / self.archive_name).is_file())
+
+    def test_archive_url_is_strict_and_local_url_names_the_final_archive(self):
+        invalid = (
+            "https://user@example.invalid/archive.tar.gz",
+            "https://example.invalid/archive.tar.gz?download=1",
+            "https://example.invalid/archive.tar.gz#fragment",
+            "https:///missing-authority.tar.gz",
+            "https://bad_host/archive.tar.gz",
+            "https://example.invalid:/archive.tar.gz",
+            "relative/archive.tar.gz",
+            (self.directory / "wrong" / self.archive_name).resolve().as_uri(),
+        )
+        for index, url in enumerate(invalid):
+            with self.subTest(url=url):
+                result, release_root = self.package_result(
+                    fake_ios_package(), f"bad-url-{index}", archive_url=url)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(release_root.exists())
+
+        release_root = self.directory / "file-url-valid-release"
+        accepted_archive = release_root.resolve() / "orchard-driver" / self.revision / self.archive_name
+        result, returned_root = self.package_result(
+            fake_ios_package(), "file-url-valid", archive_url=accepted_archive.as_uri())
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(returned_root, release_root)
+        self.assertTrue(accepted_archive.is_file())
+
+    def test_post_rename_directory_sync_failure_returns_published_result(self):
+        spec = importlib.util.spec_from_file_location("orchard_bundle_packager", PACKAGER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        release_root = self.directory / "post-rename-sync"
+        real_sync = module.sync_directory
+        parent_syncs = 0
+
+        def fail_parent(path):
+            nonlocal parent_syncs
+            if Path(path).name == "orchard-driver":
+                parent_syncs += 1
+                if parent_syncs == 2:
+                    raise OSError("injected post-rename fsync failure")
+            return real_sync(path)
+
+        with patch.object(module, "sync_directory", side_effect=fail_parent):
+            final = module.release_directory(release_root, self.archive_url, self.package)
+        self.assertEqual(final, release_root / "orchard-driver" / self.revision)
+        self.assertTrue((final / self.archive_name).is_file())
+
     def test_bundle_sources_are_read_from_the_recorded_commit(self):
         root = self.extract("committed")
-        expected = subprocess.check_output([
-            "git", "-C", ROOT, "show", self.revision + ":scripts/orchard-driver-launcher.py",
+        wrapper = subprocess.check_output([
+            "/usr/bin/git", "-C", ROOT, "show",
+            self.revision + ":scripts/orchard-driver-entrypoint.sh",
         ])
-        self.assertEqual((root / "driver/resize-hfs").read_bytes(), expected)
+        verifier = subprocess.check_output([
+            "/usr/bin/git", "-C", ROOT, "show",
+            self.revision + ":scripts/orchard-driver-launcher.py",
+        ])
+        self.assertEqual((root / "driver/resize-hfs").read_bytes(), wrapper)
+        self.assertEqual((root / "libexec/orchard-driver-launcher.py").read_bytes(), verifier)
 
     def test_manifest_binds_the_complete_tree_and_modes(self):
         root = self.extract("manifest")
@@ -284,11 +454,19 @@ class OrchardBundle(unittest.TestCase):
         (hostile / "sitecustomize.py").write_text(
             f"open({str(site_marker)!r}, 'w').write('loaded')\nraise RuntimeError('hostile site')\n"
         )
-        environment = {**os.environ, "PYTHONPATH": str(hostile), "PYTHONNOUSERSITE": "0"}
+        path_marker = self.directory / "hostile-path-loaded"
+        for name in ("python3", "dirname"):
+            executable = hostile / name
+            executable.write_text(f"#!/bin/sh\nprintf loaded > {str(path_marker)!r}\nexit 91\n")
+            executable.chmod(0o755)
+        environment = {
+            **os.environ, "PATH": str(hostile), "PYTHONPATH": str(hostile), "PYTHONNOUSERSITE": "0",
+        }
         result = self.request(root, environment)
         self.assertEqual(result.returncode, 1)
         self.assertFalse(hashlib_marker.exists())
         self.assertFalse(site_marker.exists())
+        self.assertFalse(path_marker.exists())
         self.assertNotIn(b"RuntimeError", result.stderr)
         self.assertIn(b"request and command must select protocol 1", result.stderr)
 

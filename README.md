@@ -51,7 +51,9 @@ attestation input, a byte-identical manifest copy, the one-host index, and
 inspection tools, the host layout checker, the Linux recovery worker and its
 storage fence, protocol documentation, and a per-file SHA-256 manifest. Its
 entry point is `resize-hfs-driver/driver/resize-hfs`. The launcher checks the
-whole extracted tree under isolated Python before importing a bundled module.
+whole extracted tree under isolated `/usr/bin/python3` before importing a
+bundled module. Its `/bin/sh` wrapper and verifier resolve only paths inside the
+extracted bundle.
 The packager also writes `<archive>.attestation.json`, a timestamp-free input
 that binds the Git revision, manifest digest, and exact archive digest. A
 publisher signature or build-system attestation over that file supplies

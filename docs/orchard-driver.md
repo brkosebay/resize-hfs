@@ -241,8 +241,10 @@ mode atomically creates
 `.build/release/orchard-driver/SOURCE_REVISION/` with the archive, external
 attestation input, copied manifest, one-host index, and `SHA256SUMS`. Supply an
 explicit HTTPS or absolute `file:///` archive URL so the index remains an exact
-build input. The packager refuses an existing revision directory and leaves no
-partial revision after failure.
+build input. HTTPS URLs have an authority and no credentials, query, or
+fragment. A file URL must name the final archive exactly. One protected
+advisory lock serializes publishers for a release root. The packager refuses an
+existing revision directory and leaves no partial revision after failure.
 
 Build the iOS package first. The host layout checker is compiled for the
 release host during packaging. Every tracked bundle input and checker source
@@ -250,6 +252,11 @@ comes from the recorded Git tree rather than a mutable working-tree path. A
 clean-tree and unchanged-HEAD check runs after collection. The generated iOS
 package has its own bound digest and payload checks. The iOS payload gate
 requires the unit-bound `session start-bound` and `identity-bound` commands.
+Its Debian ar has exactly `debian-binary`, `control.tar.gz`, and `data.tar.gz`.
+Both compressed ustar payloads have fixed path inventories, canonical names,
+regular-file or directory types, exact modes, bounded sizes, root ownership,
+and deterministic metadata. Extra paths, links, devices, duplicate names, and
+traversal components stop packaging.
 
 The archive carries `MANIFEST.json`, protocol 1's Python import closure, the
 ARM iOS package, both hardware-qualified inspection CLIs, the Linux table
@@ -260,8 +267,11 @@ digest, Python 3.9 minimum, and qualified artifact digests. Host keys use
 `system-machine`, such as `darwin-arm64`. The launcher verifies this inventory
 under `python3 -I -S -B` before it imports the driver. It also rejects every
 unlisted file, directory, link, or device node, so a new module cannot shadow a
-standard-library import. Isolated mode excludes `PYTHONPATH`, user packages,
-and `sitecustomize` from this pre-import boundary.
+standard-library import. The mode-0755 `/bin/sh` entry point resolves the
+bundle relative to itself and executes `/usr/bin/python3 -I -S -B` on the
+mode-0644 verifier under `libexec/`. It does not resolve an interpreter or
+helper through `PATH`. Isolated mode excludes `PYTHONPATH`, user packages, and
+`sitecustomize` from this pre-import boundary.
 
 The packager writes `<archive>.attestation.json` beside the archive. This
 timestamp-free record binds the source Git revision, manifest SHA-256, and the

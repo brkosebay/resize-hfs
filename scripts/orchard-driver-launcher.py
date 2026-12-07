@@ -1,4 +1,4 @@
-#!/usr/bin/env -S python3 -I -S -B
+#!/usr/bin/python3
 # SPDX-License-Identifier: MIT
 """Verified release-bundle entry point for the Orchard Resize HFS driver."""
 import sys

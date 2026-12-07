@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Build the reproducible, self-contained Orchard Resize HFS driver bundle."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 import gzip
 import hashlib
+import ipaddress
 import io
 import json
 import os
@@ -15,18 +18,22 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "resize-hfs-driver"
 IOS_PACKAGE = ROOT / ".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb"
+IOS_PACKAGE_MAX_BYTES = 32 << 20
+IOS_TAR_MAX_BYTES = 64 << 20
 DRIVER_REVISION = "65128d43e85e622dda94ee95b85d7f1250dfd1e4"
 QUALIFIED = {
     "device/ios9/qualified/resize-hfs": "94c2dd8328049ad229154756e867cfb0548b6237025d8340a409656111b8468e",
     "device/ios9/qualified/resize-hfs-device": "f32d4d7f8bd998d88c38106c864976ac847d1437c2efd28af915a77e85bfee9a",
 }
 SOURCES = {
-    "driver/resize-hfs": ("scripts/orchard-driver-launcher.py", 0o755),
+    "driver/resize-hfs": ("scripts/orchard-driver-entrypoint.sh", 0o755),
+    "libexec/orchard-driver-launcher.py": ("scripts/orchard-driver-launcher.py", 0o644),
     "host/orchard_driver.py": ("host/orchard_driver.py", 0o644),
     "host/ipad.py": ("host/ipad.py", 0o644),
     "host/recovery.py": ("host/recovery.py", 0o644),
@@ -48,16 +55,85 @@ CHECKER_SOURCES = (
     "device/ios9/layout.h",
     "device/ios9/data_resize.h",
 )
+CONTROL_INVENTORY = {
+    "control": ("file", 0o644, 1, 8192),
+    "postinst": ("file", 0o755, 1, 65536),
+    "prerm": ("file", 0o755, 1, 65536),
+    "postrm": ("file", 0o755, 1, 65536),
+}
+DATA_DIRECTORIES = {
+    "Applications", "Applications/ResizeHFS.app", "Applications/ResizeHFS.app/Fonts",
+    "Applications/ResizeHFS.app/LaunchScreen.storyboardc",
+    "Applications/ResizeHFS.app/_CodeSignature", "Library", "Library/LaunchDaemons",
+    "usr", "usr/libexec", "usr/share", "usr/share/doc", "usr/share/doc/ca.resize-hfs.app",
+}
+DATA_FILES = {
+    "Applications/ResizeHFS.app/Fonts/JetBrainsMono-Regular.ttf": 0o644,
+    "Applications/ResizeHFS.app/Fonts/JetBrainsMono-SemiBold.ttf": 0o644,
+    "Applications/ResizeHFS.app/Fonts/OFL.txt": 0o644,
+    "Applications/ResizeHFS.app/Icon-60@2x.png": 0o644,
+    "Applications/ResizeHFS.app/Icon-76.png": 0o644,
+    "Applications/ResizeHFS.app/Icon-76@2x.png": 0o644,
+    "Applications/ResizeHFS.app/Icon.png": 0o644,
+    "Applications/ResizeHFS.app/Info.plist": 0o644,
+    "Applications/ResizeHFS.app/LaunchScreen.storyboardc/01J-lp-oVM-view-Ze5-6b-2t3.nib": 0o644,
+    "Applications/ResizeHFS.app/LaunchScreen.storyboardc/Info.plist": 0o644,
+    "Applications/ResizeHFS.app/LaunchScreen.storyboardc/UIViewController-01J-lp-oVM.nib": 0o644,
+    "Applications/ResizeHFS.app/ResizeHFS": 0o755,
+    "Applications/ResizeHFS.app/_CodeSignature/CodeResources": 0o644,
+    "usr/libexec/resize-hfs-bridge": 0o755,
+    "usr/libexec/resize-hfs-cli": 0o700,
+    "Library/LaunchDaemons/ca.resize-hfs.storage.plist": 0o644,
+    "usr/share/doc/ca.resize-hfs.app/LICENSE": 0o644,
+    "usr/share/doc/ca.resize-hfs.app/NOTICE": 0o644,
+}
+DATA_INVENTORY = {
+    **{name: ("directory", 0o755, 0, 0) for name in DATA_DIRECTORIES},
+    **{name: ("file", mode, 1, 16 << 20) for name, mode in DATA_FILES.items()},
+}
+DATA_INVENTORY["usr/libexec/resize-hfs-cli"] = ("file", 0o700, 1, 4 << 20)
+DATA_INVENTORY["usr/libexec/resize-hfs-bridge"] = ("file", 0o755, 1, 4 << 20)
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def git_directory():
+    dot_git = ROOT / ".git"
+    info = dot_git.lstat()
+    if stat.S_ISDIR(info.st_mode):
+        return dot_git.resolve()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("The release checkout has an unsafe .git entry.")
+    raw = dot_git.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("The release worktree has invalid Git metadata.") from error
+    match = re.fullmatch(r"gitdir: ([^\r\n]+)\n?", text)
+    if match is None:
+        raise ValueError("The release worktree has invalid Git metadata.")
+    path = Path(match.group(1))
+    if not path.is_absolute():
+        path = dot_git.parent / path
+    path = path.resolve()
+    if not path.is_dir():
+        raise ValueError("The release worktree Git directory is missing.")
+    return path
+
+
 def git_output(arguments, **options):
-    environment = dict(os.environ)
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     environment["GIT_NO_REPLACE_OBJECTS"] = "1"
-    return subprocess.check_output(["git", "-C", ROOT, *arguments], env=environment, **options)
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    environment["GIT_OPTIONAL_LOCKS"] = "0"
+    command = [
+        "/usr/bin/git", "--git-dir", str(git_directory()), "--work-tree", str(ROOT),
+        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *arguments,
+    ]
+    return subprocess.check_output(command, env=environment, **options)
 
 
 def source_revision():
@@ -85,6 +161,13 @@ def committed_file(revision, path):
         raise ValueError(f"Release input is absent from the recorded commit: {path}") from error
 
 
+def verify_executing_packager(revision):
+    source = "scripts/package-orchard-driver.py"
+    running = Path(__file__).resolve()
+    if running != ROOT / source or regular_file(running, 4 << 20) != committed_file(revision, source):
+        raise ValueError("The executing packager differs from the recorded commit.")
+
+
 def host_metadata():
     system = platform.system().lower()
     machine = platform.machine().lower()
@@ -105,38 +188,141 @@ def ar_members(data):
             raise ValueError("The iOS package has an invalid ar header.")
         try:
             name = header[:16].decode("ascii").strip().rstrip("/")
+            modified = int(header[16:28].decode("ascii").strip())
+            owner = int(header[28:34].decode("ascii").strip())
+            group = int(header[34:40].decode("ascii").strip())
+            mode = int(header[40:48].decode("ascii").strip(), 8)
             size = int(header[48:58].decode("ascii").strip())
         except (UnicodeDecodeError, ValueError) as error:
             raise ValueError("The iOS package has invalid ar metadata.") from error
         at += 60
-        if not name or name in result or at + size > len(data):
+        if (header[:16] != f"{name:<16}".encode("ascii") or
+                name not in ("debian-binary", "control.tar.gz", "data.tar.gz") or name in result or
+                modified or owner or group or mode != 0o100644 or size <= 0 or at + size > len(data)):
             raise ValueError("The iOS package has invalid ar members.")
         result[name] = data[at:at + size]
-        at += size + size % 2
+        at += size
+        if size % 2:
+            if data[at:at + 1] != b"\n":
+                raise ValueError("The iOS package has invalid ar padding.")
+            at += 1
     if at != len(data):
         raise ValueError("The iOS package has invalid ar padding.")
     return result
 
 
-def tar_member(archive, name):
-    candidates = {name, "./" + name}
-    found = [member for member in archive.getmembers() if member.name in candidates]
-    if len(found) != 1 or not found[0].isfile():
-        raise ValueError(f"The iOS package does not contain {name}.")
-    opened = archive.extractfile(found[0])
-    if opened is None:
-        raise ValueError(f"The iOS package cannot read {name}.")
-    return found[0], opened.read()
+def tar_octal(field, label):
+    value = field.rstrip(b"\0 ").lstrip(b" ")
+    if not value or any(byte not in b"01234567" for byte in value):
+        raise ValueError(f"The iOS package has invalid {label} tar metadata.")
+    return int(value, 8)
+
+
+def tar_text(field, label):
+    end = field.find(b"\0")
+    if end < 0:
+        end = len(field)
+    elif any(field[end:]):
+        raise ValueError(f"The iOS package has noncanonical {label} tar metadata.")
+    try:
+        return field[:end].decode("ascii")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"The iOS package has non-ASCII {label} tar metadata.") from error
+
+
+def canonical_tar_path(raw, label, directory):
+    if directory:
+        if not raw.endswith("/") or raw.endswith("//"):
+            raise ValueError(f"The iOS package has a noncanonical {label} tar directory.")
+        raw = raw[:-1]
+    elif raw.endswith("/"):
+        raise ValueError(f"The iOS package has a noncanonical {label} tar file.")
+    if not raw.startswith("./") or "\\" in raw:
+        raise ValueError(f"The iOS package has a noncanonical {label} tar path.")
+    path = raw[2:]
+    parts = path.split("/")
+    if not path or any(not part or part in (".", "..") for part in parts):
+        raise ValueError(f"The iOS package has an unsafe {label} tar path.")
+    return path
+
+
+def gunzip_bounded(data, label):
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as compressed:
+            raw = compressed.read(IOS_TAR_MAX_BYTES + 1)
+    except (OSError, EOFError) as error:
+        raise ValueError(f"The iOS package has an invalid {label} gzip stream.") from error
+    if len(raw) > IOS_TAR_MAX_BYTES:
+        raise ValueError(f"The iOS package {label} tar exceeds its size limit.")
+    return raw
+
+
+def inspect_tar(data, label, inventory):
+    raw = gunzip_bounded(data, label)
+    if not raw or len(raw) % 512:
+        raise ValueError(f"The iOS package {label} tar has an invalid block length.")
+    at = 0
+    result = {}
+    ended = False
+    while at + 512 <= len(raw):
+        header = raw[at:at + 512]
+        if not any(header):
+            if at + 1024 > len(raw) or any(raw[at + 512:at + 1024]) or any(raw[at + 1024:]):
+                raise ValueError(f"The iOS package has invalid {label} tar termination.")
+            ended = True
+            break
+        recorded_checksum = tar_octal(header[148:156], label)
+        checked = header[:148] + b" " * 8 + header[156:]
+        if sum(checked) != recorded_checksum:
+            raise ValueError(f"The iOS package has an invalid {label} tar checksum.")
+        if header[257:263] != b"ustar\0" or header[263:265] != b"00":
+            raise ValueError(f"The iOS package {label} is not a canonical ustar archive.")
+        if (tar_octal(header[108:116], label) != 0 or tar_octal(header[116:124], label) != 0 or
+                tar_octal(header[136:148], label) != 0 or
+                tar_text(header[265:297], label) != "root" or
+                tar_text(header[297:329], label) != "wheel" or
+                tar_text(header[157:257], label) or tar_text(header[345:500], label) or
+                any(header[329:345]) or any(header[500:512])):
+            raise ValueError(f"The iOS package has unexpected {label} tar metadata.")
+        member_kind = "file" if header[156:157] == b"0" else "directory" if header[156:157] == b"5" else None
+        if member_kind is None:
+            raise ValueError(f"The iOS package has an unsafe {label} tar member type.")
+        path = canonical_tar_path(
+            tar_text(header[0:100], label), label, member_kind == "directory")
+        if path in result:
+            raise ValueError(f"The iOS package repeats {path} in {label}.")
+        expected = inventory.get(path)
+        if expected is None:
+            raise ValueError(f"The iOS package has an unexpected {label} path: {path}.")
+        kind, expected_mode, minimum, maximum = expected
+        mode = tar_octal(header[100:108], label)
+        size = tar_octal(header[124:136], label)
+        if member_kind != kind or mode != expected_mode or not minimum <= size <= maximum:
+            raise ValueError(f"The iOS package has invalid type, mode or size for {path}.")
+        content_at = at + 512
+        content_end = content_at + size
+        padded_end = content_at + ((size + 511) // 512) * 512
+        if padded_end > len(raw) or any(raw[content_end:padded_end]):
+            raise ValueError(f"The iOS package has invalid padding for {path}.")
+        result[path] = raw[content_at:content_end]
+        at = padded_end
+    if not ended or set(result) != set(inventory):
+        raise ValueError(f"The iOS package {label} tar inventory is incomplete.")
+    return result
 
 
 def inspect_ios_package(data):
+    if not 0 < len(data) <= IOS_PACKAGE_MAX_BYTES:
+        raise ValueError("The iOS package exceeds its size limit.")
     members = ar_members(data)
-    if (set(members) != {"debian-binary", "control.tar.gz", "data.tar.gz"} or
+    if (list(members) != ["debian-binary", "control.tar.gz", "data.tar.gz"] or
             members["debian-binary"] != b"2.0\n"):
         raise ValueError("The iOS package has invalid Debian members.")
-    with tarfile.open(fileobj=io.BytesIO(members["control.tar.gz"]), mode="r:gz") as control:
-        _, fields = tar_member(control, "control")
-    text = fields.decode("utf-8")
+    control = inspect_tar(members["control.tar.gz"], "control", CONTROL_INVENTORY)
+    try:
+        text = control["control"].decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("The iOS package control file is not UTF-8.") from error
     metadata = {}
     for name in ("Package", "Version", "Architecture"):
         values = [match.group(1) for match in re.finditer(
@@ -148,22 +334,32 @@ def inspect_ios_package(data):
     if (metadata["Package"] != "ca.resize-hfs.app" or metadata["Version"] != "0.1" or
             metadata["Architecture"] != "iphoneos-arm"):
         raise ValueError("The iOS package identity is not Resize HFS for ARM.")
-    with tarfile.open(fileobj=io.BytesIO(members["data.tar.gz"]), mode="r:gz") as payload:
-        worker, worker_data = tar_member(payload, "usr/libexec/resize-hfs-cli")
-        bridge, _ = tar_member(payload, "usr/libexec/resize-hfs-bridge")
-        tar_member(payload, "Library/LaunchDaemons/ca.resize-hfs.storage.plist")
-    if worker.mode & 0o111 == 0 or bridge.mode & 0o111 == 0:
-        raise ValueError("The iOS package workers are not executable.")
+    payload = inspect_tar(members["data.tar.gz"], "data", DATA_INVENTORY)
+    worker_data = payload["usr/libexec/resize-hfs-cli"]
     if b"start-bound" not in worker_data or b"identity-bound" not in worker_data:
         raise ValueError("The iOS package worker lacks its unit-bound commands.")
     return sha(worker_data), metadata["Version"]
 
 
-def regular_file(path):
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"Release input is not a regular file: {path}")
-    return path.read_bytes()
+def regular_file(path, limit=None):
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_mode & 0o022 or
+                limit is not None and not 0 < before.st_size <= limit):
+            raise ValueError(f"Release input is not a protected bounded regular file: {path}")
+        maximum = before.st_size if limit is None else min(before.st_size, limit)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(maximum + 1)
+        after = os.fstat(fd)
+        identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        if (len(data) != before.st_size or
+                identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+            raise ValueError(f"Release input changed while it was read: {path}")
+        return data
+    finally:
+        os.close(fd)
 
 
 def build_checker(directory, revision):
@@ -174,7 +370,7 @@ def build_checker(directory, revision):
         path.write_bytes(committed_file(revision, name))
     checker = directory / "check-layout"
     subprocess.run([
-        "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+        "/usr/bin/cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
         source / "recovery/check_layout.c", source / "device/ios9/layout.c", "-o", checker,
     ], check=True)
     return checker.read_bytes()
@@ -321,7 +517,8 @@ def attest(output, revision, document):
 
 def package(output, ios_package_path, revision=None):
     revision = source_revision() if revision is None else revision
-    package_data = regular_file(ios_package_path)
+    verify_executing_packager(revision)
+    package_data = regular_file(ios_package_path, IOS_PACKAGE_MAX_BYTES)
     ios_worker, ios_version = inspect_ios_package(package_data)
     files = {}
     for name, (source, mode) in SOURCES.items():
@@ -343,11 +540,63 @@ def package(output, ios_package_path, revision=None):
     return output, revision, document
 
 
-def checked_archive_url(url):
-    if (not isinstance(url, str) or any(character.isspace() for character in url) or
-            not (url.startswith("https://") or url.startswith("file:///"))):
+def checked_archive_url(url, expected_archive):
+    if not isinstance(url, str) or any(character.isspace() for character in url):
         raise ValueError("The archive URL must be one absolute HTTPS or file URL.")
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("The archive URL has an invalid authority.") from error
+    if parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
+        raise ValueError("The archive URL cannot contain credentials, a query, or a fragment.")
+    if parsed.scheme == "https":
+        host = parsed.hostname or ""
+        valid_host = False
+        try:
+            ipaddress.ip_address(host)
+            valid_host = True
+        except ValueError:
+            labels = host.rstrip(".").split(".")
+            valid_host = (len(host) <= 253 and all(
+                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                for label in labels
+            ))
+        if (not parsed.netloc or not valid_host or parsed.netloc.endswith(":") or
+                port is not None and not 1 <= port <= 65535):
+            raise ValueError("The HTTPS archive URL has an invalid authority.")
+    elif parsed.scheme == "file":
+        expected = expected_archive.resolve().as_uri()
+        if url != expected:
+            raise ValueError("The file archive URL must name the final archive exactly.")
+    else:
+        raise ValueError("The archive URL must use HTTPS or file.")
     return url
+
+
+@contextmanager
+def release_lock(root):
+    root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    lock = root / ".orchard-driver-release.lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or
+                info.st_mode & 0o077):
+            raise ValueError("The release lock is not a protected current-user file.")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def write_release_file(path, data, mode=0o644):
@@ -372,53 +621,58 @@ def sync_directory(path):
 
 
 def release_directory(root, archive_url, ios_package_path):
-    archive_url = checked_archive_url(archive_url)
     revision = source_revision()
     platform_name = host_metadata()["platform"]
     parent = root / "orchard-driver"
     final = parent / revision
-    if final.exists() or final.is_symlink():
-        raise ValueError(f"The release directory already exists: {final}")
-    parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    staged = Path(tempfile.mkdtemp(prefix=".incomplete-", dir=parent))
-    try:
-        archive_name = f"resize-hfs-driver-{platform_name}.tar.gz"
-        output = staged / archive_name
-        _, packaged_revision, document = package(output, ios_package_path, revision)
-        if packaged_revision != revision:
-            raise ValueError("The packaged source revision changed.")
-        attestation_name = archive_name + ".attestation.json"
-        manifest_name = "MANIFEST.json"
-        index_name = "index.json"
-        write_release_file(staged / manifest_name, document)
-        index = {
-            "kind": "resize-hfs.orchard-driver-index.v1",
-            "schema": 1,
-            "drivers": {
-                platform_name: {
-                    "url": archive_url,
-                    "bytes": output.stat().st_size,
-                    "sha256": sha(output.read_bytes()),
-                },
-            },
-        }
-        index_bytes = json.dumps(index, sort_keys=True, indent=2).encode() + b"\n"
-        write_release_file(staged / index_name, index_bytes)
-        checksummed = sorted((archive_name, attestation_name, manifest_name, index_name))
-        sums = "".join(
-            f"{sha((staged / name).read_bytes())}  {name}\n" for name in checksummed
-        ).encode()
-        write_release_file(staged / "SHA256SUMS", sums)
-        sync_directory(staged)
+    archive_name = f"resize-hfs-driver-{platform_name}.tar.gz"
+    archive_url = checked_archive_url(archive_url, final / archive_name)
+    with release_lock(root):
         if final.exists() or final.is_symlink():
             raise ValueError(f"The release directory already exists: {final}")
-        os.rename(staged, final)
-        sync_directory(parent)
-        return final
-    except BaseException:
-        if staged.exists():
-            shutil.rmtree(staged)
-        raise
+        parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        staged = Path(tempfile.mkdtemp(prefix=".incomplete-", dir=parent))
+        try:
+            output = staged / archive_name
+            _, packaged_revision, document = package(output, ios_package_path, revision)
+            if packaged_revision != revision:
+                raise ValueError("The packaged source revision changed.")
+            attestation_name = archive_name + ".attestation.json"
+            manifest_name = "MANIFEST.json"
+            index_name = "index.json"
+            write_release_file(staged / manifest_name, document)
+            index = {
+                "kind": "resize-hfs.orchard-driver-index.v1",
+                "schema": 1,
+                "drivers": {
+                    platform_name: {
+                        "url": archive_url,
+                        "bytes": output.stat().st_size,
+                        "sha256": sha(output.read_bytes()),
+                    },
+                },
+            }
+            index_bytes = json.dumps(index, sort_keys=True, indent=2).encode() + b"\n"
+            write_release_file(staged / index_name, index_bytes)
+            checksummed = sorted((archive_name, attestation_name, manifest_name, index_name))
+            sums = "".join(
+                f"{sha((staged / name).read_bytes())}  {name}\n" for name in checksummed
+            ).encode()
+            write_release_file(staged / "SHA256SUMS", sums)
+            sync_directory(staged)
+            sync_directory(parent)
+            if final.exists() or final.is_symlink():
+                raise ValueError(f"The release directory already exists: {final}")
+            os.rename(staged, final)
+            try:
+                sync_directory(parent)
+            except OSError:
+                pass
+            return final
+        except BaseException:
+            if staged.exists():
+                shutil.rmtree(staged)
+            raise
 
 
 def main(argv=None):
