@@ -58,7 +58,8 @@ int main(void) {
         *p = 0;
         args[count++] = p + 1;
     }
-    if (count != 2 || (strcmp(request, "inspect") && strcmp(request, "layout-headers"))) {
+    if (count != 2 || (strcmp(request, "identity") && strcmp(request, "inspect") &&
+                       strcmp(request, "layout-headers"))) {
         if (strcmp(request,"session") || count < 3) return 1;
         const char *act = args[2];
         int has_bytes = !strcmp(act,"plan") || !strcmp(act,"start");

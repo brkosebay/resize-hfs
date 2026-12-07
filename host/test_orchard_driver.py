@@ -67,11 +67,11 @@ class DriverTests(unittest.TestCase):
         }
         if operation != "status":
             request["ssh"] = {"alias": "root@test", "config": str(self.config)}
-        if operation == "ios-prepare":
+        if operation in {"ios-prepare", "ios-collect-ticket"}:
             request["environment"] = "ios"
-        if operation in {"ios-plan", "ios-shrink"}:
+        if operation in {"ios-plan", "ios-shrink", "ios-collect-ticket"}:
             request["target_bytes"] = 40 << 30
-        if operation in {"ios-shrink", "linux-apply"}:
+        if operation in {"ios-shrink", "ios-collect-ticket", "linux-apply"}:
             request["plan_id"] = PLAN_ID
         if operation in {"native-prove", "linux-preflight", "linux-apply", "ios-verify"}:
             request["ticket"] = str(self.ticket)
@@ -382,6 +382,90 @@ class DriverTests(unittest.TestCase):
                 self.assertRaises(driver.ProtocolError):
             driver.ios_prepare(request)
         prepare.assert_not_called()
+
+    def test_ios_collect_ticket_refreshes_same_run_and_acknowledges_after_save(self):
+        request = self.request("ios-collect-ticket")
+        identity = {"schemaVersion": 1, "scope": "device_identity", "productType": "iPad2,5",
+                    "buildVersion": "13G36", "ecid": ECID_TEXT}
+        operation = {"schemaVersion": 1, "state": "mounted_resize_verified", "planID": PLAN_ID}
+        ticket = {"kind": "resize-hfs.recovery.v1", "product": "iPad2,5", "build": "13G36"}
+        plan_path = self.records / OTHER_PLAN_ID / "ResizeHFS-Recovery.json"
+        saved = {"request_id": "b281f257-42fe-405c-b9b9-bb597a35c5a0", "path": plan_path,
+                 "ticket_sha256": "3" * 64, "layout": {"planID": OTHER_PLAN_ID},
+                 "ticket": ticket}
+
+        class Session:
+            directory = self.records
+            def bounded(self, command, _limit, _operation, timeout=20):
+                if command == driver.DARWIN_IDENTITY_COMMAND:
+                    return DARWIN_IDENTITY
+                if command == "/usr/sbin/sysctl -n hw.machine kern.osversion":
+                    return b"iPad2,5\n13G36\n"
+                raise AssertionError(command)
+
+        manager = MagicMock()
+        session = Session()
+        manager.__enter__.return_value = session
+        manager.__exit__.return_value = False
+        calls = []
+        with patch.object(driver, "ios_session", return_value=manager), \
+                patch.object(driver.recovery_export, "receive_export",
+                             side_effect=[(None, identity, operation), (b"export", identity, operation)]) as receive, \
+                patch.object(driver.recovery_export, "save_driver_export",
+                             side_effect=lambda *args: calls.append("save") or saved), \
+                patch.object(driver.recovery_export, "acknowledge",
+                             side_effect=lambda *args, **kwargs: calls.append("ack")) as acknowledge:
+            first_ok, first_events, first_errors = self.run_one(request)
+            second_ok, second_events, second_errors = self.run_one(request)
+        self.assertTrue(first_ok)
+        self.assertTrue(second_ok)
+        self.assertEqual(first_errors + second_errors, "")
+        self.assertEqual(first_events[-1]["status"], "needs-action")
+        self.assertEqual(first_events[-1]["needs_action"], "export-ticket")
+        self.assertEqual(second_events[-1]["status"], "ok")
+        result = second_events[-1]["result"]
+        self.assertEqual(result["path"], str(plan_path))
+        self.assertEqual(result["ticketSHA256"], "3" * 64)
+        self.assertEqual(result["recoveryPlanID"], OTHER_PLAN_ID)
+        self.assertEqual(result["ticketKind"], "resize-hfs.recovery.v1")
+        self.assertEqual((result["product"], result["build"]), ("iPad2,5", "13G36"))
+        self.assertEqual(calls, ["save", "ack"])
+        self.assertEqual(receive.call_count, 2)
+        acknowledge.assert_called_once_with(
+            session, saved["request_id"], plan_path, evidence=saved, target_ecid=ECID_TEXT)
+        terminal = json.loads(next(self.records.rglob("ios-collect-ticket.terminal.json")).read_bytes())
+        self.assertEqual(terminal["status"], "ok")
+        self.assertEqual(terminal["result"], result)
+
+    def test_ios_collect_ticket_does_not_acknowledge_a_persistence_failure(self):
+        request = self.request("ios-collect-ticket")
+        identity = {"schemaVersion": 1, "scope": "device_identity", "productType": "iPad2,5",
+                    "buildVersion": "13G36", "ecid": ECID_TEXT}
+        operation = {"schemaVersion": 1, "state": "running", "planID": PLAN_ID}
+
+        class Session:
+            def bounded(self, command, _limit, _operation, timeout=20):
+                if command == driver.DARWIN_IDENTITY_COMMAND:
+                    return DARWIN_IDENTITY
+                if command == "/usr/sbin/sysctl -n hw.machine kern.osversion":
+                    return b"iPad2,5\n13G36\n"
+                raise AssertionError(command)
+
+        manager = MagicMock()
+        manager.__enter__.return_value = Session()
+        manager.__exit__.return_value = False
+        with patch.object(driver, "ios_session", return_value=manager), \
+                patch.object(driver.recovery_export, "receive_export",
+                             return_value=(b"export", identity, operation)), \
+                patch.object(driver.recovery_export, "save_driver_export",
+                             side_effect=OSError("injected persistence failure")), \
+                patch.object(driver.recovery_export, "acknowledge") as acknowledge:
+            ok, events, errors = self.run_one(request)
+        self.assertFalse(ok)
+        self.assertIn("injected persistence failure", errors)
+        self.assertEqual(events[-1]["status"], "failed")
+        self.assertEqual(events[-1]["mutation_count"], 0)
+        acknowledge.assert_not_called()
 
     def test_ticket_plan_rejection_happens_before_intent_or_ios_session(self):
         request = self.request("ios-shrink", ticket=str(self.ticket))

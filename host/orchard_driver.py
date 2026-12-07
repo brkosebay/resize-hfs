@@ -23,13 +23,15 @@ import uuid
 
 import ipad
 import recovery
+import recovery_export
 from capture_headers import Remote
 
 
 PROTOCOL = 1
-OPERATIONS = {"ios-prepare", "ios-plan", "ios-shrink", "native-prove", "linux-preflight",
-              "linux-apply", "ios-verify", "status"}
+OPERATIONS = {"ios-prepare", "ios-plan", "ios-shrink", "ios-collect-ticket", "native-prove",
+              "linux-preflight", "linux-apply", "ios-verify", "status"}
 MUTATIONS = {"ios-shrink", "linux-apply"}
+REFRESH_OPERATIONS = {"ios-collect-ticket", "status"}
 QUALIFIED_TARGET = {"board": "p105", "product": "iPad2,5", "build": "13G36"}
 QUALIFIED_DATA_BYTES = 40 << 30
 QUALIFIED_CAPACITY_BYTES = 64_000_000_000
@@ -341,13 +343,14 @@ def validate_request(raw, cli_protocol):
     records = durable_records_directory(Path(records))
     request = {**raw, "target": target, "records_directory": str(records)}
     target_bytes = raw.get("target_bytes")
-    if operation in {"ios-plan", "ios-shrink"}:
+    if operation in {"ios-plan", "ios-shrink", "ios-collect-ticket"}:
         if target_bytes != QUALIFIED_DATA_BYTES:
             raise ProtocolError("This P105 profile requires a 42,949,672,960-byte Data target.")
     elif target_bytes is not None and (type(target_bytes) is not int or target_bytes <= 0):
         raise ProtocolError("target_bytes must be a positive integer.")
     plan_id = raw.get("plan_id")
-    if operation in {"ios-shrink", "linux-apply"} and (not isinstance(plan_id, str) or not HEX64.fullmatch(plan_id)):
+    if operation in {"ios-shrink", "ios-collect-ticket", "linux-apply"} and (
+            not isinstance(plan_id, str) or not HEX64.fullmatch(plan_id)):
         raise ProtocolError("This operation requires the reviewed 64-digit plan_id.")
     if plan_id is not None and (not isinstance(plan_id, str) or not HEX64.fullmatch(plan_id)):
         raise ProtocolError("plan_id must be a lowercase 64-digit SHA-256 value.")
@@ -374,9 +377,9 @@ def validate_request(raw, cli_protocol):
     if environment not in {"local", "ios", "native", "linux"}:
         raise ProtocolError("environment must be local, ios, native or linux.")
     request["environment"] = environment
+    if operation in {"ios-prepare", "ios-collect-ticket"} and environment != "ios":
+        raise ProtocolError(f"{operation} requires environment ios.")
     if operation == "ios-prepare":
-        if environment != "ios":
-            raise ProtocolError("ios-prepare requires environment ios.")
         try:
             snapshot = ipad.ui_package_evidence()
         except (OSError, ValueError, tarfile.TarError) as error:
@@ -605,6 +608,30 @@ def ios_plan(request):
     return Outcome({"inspection": inspection, "plan": plan, "planID": plan_id})
 
 
+def ios_collect_ticket(request):
+    with ios_session(request) as session:
+        ios_identity(request, session)
+        checked_ios_platform(request, session)
+        raw, bound_identity, operation = recovery_export.receive_export(
+            session, request["target"], request["plan_id"], request["target_bytes"])
+        if raw is None:
+            return Outcome({"state": "waiting-for-export", "identity": bound_identity,
+                            "operation": operation}, "needs-action", "export-ticket")
+        saved = recovery_export.save_driver_export(
+            raw, Path(request["records_directory"]), request["target"], request["target_bytes"])
+        recovery_export.acknowledge(
+            session, saved["request_id"], saved["path"], evidence=saved,
+            target_ecid=request["target"]["ecid"])
+    ticket = saved["ticket"]
+    result = {"kind": "resize-hfs.ios-collect-ticket.v1", "schema": 1,
+              "path": str(saved["path"]), "ticketSHA256": saved["ticket_sha256"],
+              "recoveryPlanID": saved["layout"]["planID"], "ticketKind": ticket["kind"],
+              "product": ticket["product"], "build": ticket["build"],
+              "requestID": saved["request_id"], "identity": bound_identity,
+              "operation": operation}
+    return Outcome(result)
+
+
 def ios_shrink(request, gate):
     if request.get("ticket"):
         ticket_context(request)
@@ -724,7 +751,8 @@ def status(request):
     return Outcome(result)
 
 
-HANDLERS = {"ios-prepare": ios_prepare, "ios-plan": ios_plan, "ios-shrink": ios_shrink,
+HANDLERS = {"ios-prepare": ios_prepare, "ios-plan": ios_plan,
+            "ios-collect-ticket": ios_collect_ticket, "ios-shrink": ios_shrink,
             "native-prove": native_prove,
             "linux-preflight": linux_preflight, "linux-apply": linux_apply,
             "ios-verify": ios_verify, "status": status}
@@ -937,7 +965,7 @@ def save_caller_terminal(path, event, request):
                     event["request_sha256"])
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
                 raise ProtocolError("The saved caller terminal is invalid.") from error
-            if request["operation"] not in MUTATIONS and request["operation"] != "status":
+            if request["operation"] not in MUTATIONS and request["operation"] not in REFRESH_OPERATIONS:
                 return saved
             if request["operation"] in MUTATIONS and terminal_strength(saved) >= terminal_strength(event):
                 return saved
@@ -1023,7 +1051,7 @@ def execute(request, output, diagnostics):
                     emit(output, event)
                     return False
 
-        if not mutation and request["operation"] != "status" and terminal.exists():
+        if not mutation and request["operation"] not in REFRESH_OPERATIONS and terminal.exists():
             saved = validate_terminal(json.loads(terminal.read_bytes()), request, request_sha)
             emit(output, saved)
             return saved["status"] in {"ok", "needs-action"}
@@ -1069,7 +1097,7 @@ def execute(request, output, diagnostics):
             request["_intent_receipt_sha256"] = record["receipt_sha256"]
             gate_called = True
 
-        if request["operation"] == "status":
+        if request["operation"] in REFRESH_OPERATIONS:
             status_observation = exclusive_lock(directory / "status-observation.lock")
             status_observation.__enter__()
             status_observation_entered = True

@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
 """Receive the app's saved recovery plan through the existing USB SSH session."""
 import base64
+import binascii
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -19,6 +22,16 @@ EXPORTS = ipad.ROOT / ".local/recovery-exports"
 RECEIPT = "/var/run/resize-hfs-recovery-export.json"
 REQUEST_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 MAX_REQUEST_BYTES = 49152
+MAX_BOUND_RESPONSE_BYTES = MAX_REQUEST_BYTES + 8192
+EXPORT_KIND = "resize-hfs.usb-export.v1"
+EXPORT_FIELDS = {"kind", "schemaVersion", "requestID", "product", "build", "ecid",
+                 "targetBytes", "plan"}
+PLAN_FIELDS = {"kind", "product", "build", "before", "after", "volumeIdentity",
+               "filesystemBytes", "usedBytes", "blockBytes", "requestedBytes", "targetBytes",
+               "space", "replaceFollowing"}
+STATUS_FIELDS = {"schemaVersion", "protocol", "state", "planID", "workerPID", "beforeBytes",
+                 "targetBytes", "observedBytes", "stepBytes", "recordTime", "kernelErrno",
+                 "canStop", "stopRequested", "acknowledged"}
 
 REQUEST_PATH = "'Library/Application Support/ResizeHFS/USBExport.json'"
 READ_REQUEST = f"""
@@ -36,6 +49,170 @@ case $# in
     *) exit 1 ;;
 esac
 """
+
+
+def unique_object(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("The USB export contains a duplicate JSON key.")
+        result[name] = value
+    return result
+
+
+def bound_read_command(ecid, plan_id):
+    if not re.fullmatch(r"0x[0-9a-f]{8,16}", ecid):
+        raise ValueError("The expected export ECID is invalid.")
+    if not re.fullmatch(r"[0-9a-f]{64}", plan_id):
+        raise ValueError("The expected resize plan ID is invalid.")
+    helper = shlex.quote(ipad.UI_CLI)
+    return ("set -e\n" + helper + " identity-bound " + ecid[2:] + "\n" + helper +
+            " session status " + plan_id + "\n" + READ_REQUEST)
+
+
+def parse_line(raw, label):
+    try:
+        value = json.loads(raw, object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"The {label} is invalid JSON.") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"The {label} is not a JSON object.")
+    return value
+
+
+def receive_export(session, target, plan_id, target_bytes):
+    raw = ipad.bounded_session_output(
+        session, bound_read_command(target["ecid"], plan_id), MAX_BOUND_RESPONSE_BYTES,
+        "Resize HFS recovery export", timeout=20)
+    identity_raw, separator, remainder = raw.partition(b"\n")
+    status_raw, second_separator, export = remainder.partition(b"\n")
+    if not separator or not second_separator:
+        raise ValueError("The bound recovery-export response is incomplete.")
+    identity = parse_line(identity_raw, "bound iOS identity")
+    expected_identity = {"schemaVersion": 1, "scope": "device_identity",
+                         "productType": target["product"], "buildVersion": target["build"],
+                         "ecid": target["ecid"]}
+    if identity != expected_identity or type(identity.get("schemaVersion")) is not int:
+        raise ValueError("The bound recovery-export identity differs from the selected target.")
+    operation = parse_line(status_raw, "bound resize status")
+    if (not STATUS_FIELDS.issubset(operation) or
+            type(operation.get("schemaVersion")) is not int or operation["schemaVersion"] != 1 or
+            type(operation.get("protocol")) is not int or operation["protocol"] != 2 or
+            operation.get("state") != "mounted_resize_verified" or
+            operation.get("planID") != plan_id or
+            type(operation.get("workerPID")) is not int or operation["workerPID"] != 0 or
+            type(operation.get("beforeBytes")) is not int or operation["beforeBytes"] <= target_bytes or
+            type(operation.get("targetBytes")) is not int or operation["targetBytes"] != target_bytes or
+            type(operation.get("observedBytes")) is not int or operation["observedBytes"] != target_bytes or
+            type(operation.get("stepBytes")) is not int or operation["stepBytes"] != target_bytes or
+            type(operation.get("recordTime")) is not int or operation["recordTime"] <= 0 or
+            type(operation.get("kernelErrno")) is not int or operation["kernelErrno"] != 0 or
+            operation.get("canStop") is not False or operation.get("stopRequested") is not False or
+            type(operation.get("acknowledged")) is not bool):
+        raise ValueError("The bound recovery-export status is not the completed reviewed resize plan.")
+    if len(export) > MAX_REQUEST_BYTES:
+        raise ValueError("The USB export exceeds the maximum size.")
+    return export or None, identity, operation
+
+
+def parse_driver_export(raw, target, target_bytes, checker=recovery.CHECKER):
+    if not 0 < len(raw) <= MAX_REQUEST_BYTES:
+        raise ValueError("The USB export size is invalid.")
+    request = parse_line(raw, "USB export")
+    if set(request) != EXPORT_FIELDS or request.get("kind") != EXPORT_KIND or \
+            type(request.get("schemaVersion")) is not int or request["schemaVersion"] != 1:
+        raise ValueError("The USB export envelope is not protocol version 1.")
+    identity = request["requestID"]
+    if not isinstance(identity, str) or not REQUEST_ID.fullmatch(identity):
+        raise ValueError("The USB export request ID is invalid.")
+    if (request.get("product") != target["product"] or request.get("build") != target["build"] or
+            request.get("ecid") != target["ecid"] or
+            type(request.get("targetBytes")) is not int or request["targetBytes"] != target_bytes):
+        raise ValueError("The USB export target differs from the selected resize target.")
+    encoded = request.get("plan")
+    if not isinstance(encoded, str):
+        raise ValueError("The USB export is missing its recovery plan.")
+    try:
+        plan = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError("The USB export recovery plan is not valid base64.") from error
+    if (not 0 < len(plan) <= 32768 or
+            base64.b64encode(plan).decode("ascii") != encoded):
+        raise ValueError("The recovery plan size or encoding is invalid.")
+    document = parse_line(plan, "recovery plan")
+    if (set(document) != PLAN_FIELDS or document.get("kind") != "resize-hfs.recovery.v1" or
+            document.get("product") != target["product"] or document.get("build") != target["build"] or
+            document.get("targetBytes") != target_bytes):
+        raise ValueError("The recovery plan identity differs from its USB export envelope.")
+    parsed, layout = recovery.ticket_bytes(plan, checker)
+    return {"request_id": identity, "envelope": request, "plan": plan,
+            "ticket": parsed, "layout": layout,
+            "ticket_sha256": hashlib.sha256(plan).hexdigest()}
+
+
+def durable_child(parent, name):
+    parent = ipad.private_directory(parent)
+    path = parent / name
+    created = False
+    try:
+        path.mkdir(mode=0o700)
+        created = True
+    except FileExistsError:
+        pass
+    ipad.private_directory(path)
+    if created:
+        descriptor = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return path
+
+
+def immutable_bytes(path, raw):
+    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as output:
+        os.fchmod(output.fileno(), 0o400)
+        output.write(raw)
+        output.flush()
+        os.fsync(output.fileno())
+    staged = Path(output.name)
+    try:
+        try:
+            os.link(staged, path)
+        except FileExistsError:
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(path, flags)
+            try:
+                info = os.fstat(descriptor)
+                with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                    observed = stream.read(len(raw) + 1)
+            finally:
+                os.close(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                    stat.S_IMODE(info.st_mode) != 0o400 or info.st_nlink != 1 or observed != raw):
+                raise ValueError("An earlier recovery plan has the same ID and different contents.")
+        staged.unlink()
+        descriptor = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def save_driver_export(raw, directory, target, target_bytes, checker=recovery.CHECKER):
+    parsed = parse_driver_export(raw, target, target_bytes, checker)
+    plan_id = parsed["layout"]["planID"]
+    destination = durable_child(Path(directory), plan_id) / "ResizeHFS-Recovery.json"
+    immutable_bytes(destination, parsed["plan"])
+    parsed["path"] = destination
+    return parsed
 
 
 def save_export(raw, directory, checker=recovery.CHECKER):
@@ -77,13 +254,34 @@ def save_export(raw, directory, checker=recovery.CHECKER):
     return identity, target
 
 
-def acknowledge(session, identity, path):
+def acknowledge(session, identity, path, evidence=None, target_ecid=None):
     local = session.directory / "export-receipt.json"
-    local.write_text(json.dumps({"requestID": identity, "path": str(path)}))
+    receipt = {"requestID": identity, "path": str(path)}
+    if evidence is not None:
+        receipt.update(kind="resize-hfs.usb-export-receipt.v1", schemaVersion=1,
+                       ticketSHA256=evidence["ticket_sha256"],
+                       recoveryPlanID=evidence["layout"]["planID"])
+    if target_ecid is not None:
+        if not re.fullmatch(r"0x[0-9a-f]{8,16}", target_ecid):
+            raise ValueError("The acknowledgement ECID is invalid.")
+        receipt["ecid"] = target_ecid
+    local.write_text(json.dumps(receipt))
+    local.chmod(0o600)
     staged = RECEIPT + "." + secrets.token_hex(12)
     try:
-        session.sftp(f"put {ipad.sftp_path(local)} {staged}\nchmod 644 {staged}\nrename {staged} {RECEIPT}\n", timeout=15)
-    except (OSError, subprocess.SubprocessError):
+        if target_ecid is None:
+            session.sftp(
+                f"put {ipad.sftp_path(local)} {staged}\nchmod 644 {staged}\n"
+                f"rename {staged} {RECEIPT}\n", timeout=15)
+        else:
+            session.sftp(
+                f"put {ipad.sftp_path(local)} {staged}\nchmod 600 {staged}\n", timeout=15)
+            command = (shlex.quote(ipad.UI_CLI) + " identity-bound " + target_ecid[2:] +
+                       " >/dev/null && test ! -L " + staged + " && test -f " + staged +
+                       " && chmod 644 " + staged + " && exec /bin/mv -f " + staged + " " + RECEIPT)
+            ipad.bounded_session_output(
+                session, command, 4096, "Recovery export acknowledgement", timeout=15)
+    except (OSError, ValueError, subprocess.SubprocessError):
         try:
             session.sftp(f"-rm {staged}\n", timeout=8)
         except (OSError, subprocess.SubprocessError):

@@ -42,8 +42,9 @@ Credential-shaped request fields are rejected at every nesting level.
 
 ## Operations
 
-Protocol 1 supports `ios-prepare`, `ios-plan`, `ios-shrink`, `native-prove`,
-`linux-preflight`, `linux-apply`, `ios-verify` and `status`.
+Protocol 1 supports `ios-prepare`, `ios-plan`, `ios-shrink`,
+`ios-collect-ticket`, `native-prove`, `linux-preflight`, `linux-apply`,
+`ios-verify` and `status`.
 
 `ios-prepare` admits one protected bundled Debian package, freezes its package
 and worker bytes, and uses the frozen SSH transport. It queries the package
@@ -64,6 +65,22 @@ schema version 1, state `submitted` and the matching plan ID. A successful
 submission without an exported ticket returns `needs-action` with
 `collect-ticket`.
 
+`ios-collect-ticket` requires the reviewed resize plan ID and target byte
+count. It keeps device-tree admission, product and build checks, the native
+`identity-bound` proof, resize-journal read and bounded export read in one
+admitted iOS session. The app export has exact version-1 fields for its kind,
+request ID, product, build, ECID, target bytes and base64 ticket. The driver
+requires the protocol-2 journal to report the reviewed resize as
+`mounted_resize_verified`, then checks the inner recovery ticket and layout
+before it publishes the exact ticket bytes at mode 0400 below
+`records_directory/RECOVERY_PLAN_ID/`.
+Directory and file entries are fsynced before the acknowledgement is copied
+back to iOS. The acknowledgement command rechecks the ECID immediately before
+publishing its receipt. The result returns the path, ticket SHA-256, recovery
+plan ID, ticket kind, product and build. A missing export returns
+`needs-action` with `export-ticket`; the same run ID may be retried. Failed
+validation or local persistence never acknowledges the device export.
+
 `native-prove` runs the read-only native recovery checks. `linux-preflight`
 checks the native proof and both table copies. `linux-apply` validates the
 frozen ticket, protected recovery identity, native proof and fresh preflight
@@ -76,11 +93,10 @@ then executes the frozen worker bytes in that same Python process. A changed
 unit cannot reach the worker. `ios-verify` checks the mounted result.
 
 `status` reads durable records and can query the iOS journal or Linux header
-pair. Every status request runs again, even when its run ID already has a
-receipt. The newly generated terminal replaces the prior status receipt after
-its digest and bindings validate. A per-run process lock covers live status
-observation through receipt publication, so a slower older observation cannot
-replace a newer one.
+pair. Status and `ios-collect-ticket` run again when their run ID already has a
+receipt. A newly validated terminal replaces the prior refreshable receipt. A
+per-run process lock covers each live observation through receipt publication,
+so a slower older observation cannot replace a newer one.
 
 ## Unit identity
 

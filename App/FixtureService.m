@@ -143,7 +143,10 @@
             for (int i = 0; i < 3; ++i) [bundle appendData:h];
             return bundle;
         }
-        if ([command isEqual:@"inspect"]) result = @{
+        if ([command isEqual:@"identity"]) result = @{
+            @"schemaVersion":@1, @"scope":@"device_identity", @"productType":@"iPad2,5",
+            @"buildVersion":@"13G36", @"ecid":@"0x123456789abc"};
+        else if ([command isEqual:@"inspect"]) result = @{
             @"schemaVersion":@1, @"productType":@"iPad2,5", @"buildVersion":@"13G36",
             @"system":@{@"providerBytes":@(disk.parts[0].end - disk.parts[0].begin)},
             @"data":@{@"bsdName":@"disk0s1s2", @"filesystemBytes":@(fs), @"filesystemFreeBytes":@(freeBytes),

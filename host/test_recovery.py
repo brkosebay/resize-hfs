@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Exercise the UIKit partition proposals, offline proof and real pair-write order using disposable files."""
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -97,6 +98,120 @@ class Recovery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "aligned"):
             recovery_export.save_export(raw, directory, self.checker)
         self.assertEqual(list(directory.iterdir()), [])
+
+    def driver_export(self, plan=None, **changes):
+        plan = plan or json.dumps(plain_ticket(), sort_keys=True, separators=(",", ":")).encode()
+        envelope = {"kind": recovery_export.EXPORT_KIND, "schemaVersion": 1,
+                    "requestID": "b281f257-42fe-405c-b9b9-bb597a35c5a0",
+                    "product": "iPad2,5", "build": "13G36", "ecid": "0x123456789abc",
+                    "targetBytes": TARGET, "plan": base64.b64encode(plan).decode()}
+        envelope.update(changes)
+        return json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode(), plan
+
+    def test_driver_export_validates_and_persists_immutable_ticket(self):
+        raw, plan = self.driver_export()
+        target = {"product": "iPad2,5", "build": "13G36", "ecid": "0x123456789abc"}
+        saved = recovery_export.save_driver_export(raw, self.dir / "records", target, TARGET, self.checker)
+        plan_id = saved["layout"]["planID"]
+        self.assertEqual(saved["path"], self.dir / "records" / plan_id / "ResizeHFS-Recovery.json")
+        self.assertEqual(saved["path"].read_bytes(), plan)
+        self.assertEqual(saved["path"].stat().st_mode & 0o777, 0o400)
+        self.assertEqual(saved["ticket_sha256"], hashlib.sha256(plan).hexdigest())
+        again = recovery_export.save_driver_export(raw, self.dir / "records", target, TARGET, self.checker)
+        self.assertEqual(again["path"], saved["path"])
+        altered_plan = json.dumps(plain_ticket(), indent=2).encode()
+        altered, _ = self.driver_export(altered_plan)
+        with self.assertRaisesRegex(ValueError, "same ID and different contents"):
+            recovery_export.save_driver_export(
+                altered, self.dir / "records", target, TARGET, self.checker)
+
+    def test_driver_export_rejects_hostile_envelopes_and_tickets(self):
+        target = {"product": "iPad2,5", "build": "13G36", "ecid": "0x123456789abc"}
+        for change in ({"kind": "other"}, {"schemaVersion": True}, {"ecid": "0x123456789abd"},
+                       {"product": "iPad3,1"}, {"build": "13G37"}, {"targetBytes": TARGET - 4096}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                recovery_export.parse_driver_export(
+                    self.driver_export(**change)[0], target, TARGET, self.checker)
+        invalid = {**plain_ticket(), "product": "iPad3,1"}
+        with self.assertRaisesRegex(ValueError, "identity differs"):
+            recovery_export.parse_driver_export(
+                self.driver_export(json.dumps(invalid).encode())[0], target, TARGET, self.checker)
+        duplicate = self.driver_export()[0].replace(
+            b'{"build":"13G36",', b'{"build":"13G36","build":"13G36",', 1)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            recovery_export.parse_driver_export(duplicate, target, TARGET, self.checker)
+        with self.assertRaisesRegex(ValueError, "size"):
+            recovery_export.parse_driver_export(
+                b"x" * (recovery_export.MAX_REQUEST_BYTES + 1), target, TARGET, self.checker)
+
+    def test_bound_receiver_uses_one_session_and_enforces_size(self):
+        raw, _ = self.driver_export()
+        identity = {"schemaVersion": 1, "scope": "device_identity", "productType": "iPad2,5",
+                    "buildVersion": "13G36", "ecid": "0x123456789abc"}
+        operation = {"schemaVersion": 1, "protocol": 2, "state": "mounted_resize_verified",
+                     "planID": "1" * 64, "workerPID": 0, "beforeBytes": SOURCE,
+                     "targetBytes": TARGET, "observedBytes": TARGET, "stepBytes": TARGET,
+                     "recordTime": 123, "kernelErrno": 0, "canStop": False,
+                     "stopRequested": False, "acknowledged": False}
+
+        class Session:
+            def __init__(self, export):
+                self.export = export
+                self.commands = []
+            def bounded(self, command, limit, label, timeout=20):
+                self.commands.append((command, limit, label, timeout))
+                return json.dumps(identity).encode() + b"\n" + json.dumps(operation).encode() + b"\n" + self.export
+
+        session = Session(raw)
+        exported, observed, status = recovery_export.receive_export(
+            session, {"product": "iPad2,5", "build": "13G36", "ecid": "0x123456789abc"},
+            "1" * 64, TARGET)
+        self.assertEqual((exported, observed, status), (raw, identity, operation))
+        command = session.commands[0][0]
+        self.assertIn("identity-bound 123456789abc", command)
+        self.assertIn("session status " + "1" * 64, command)
+        with self.assertRaisesRegex(ValueError, "maximum size"):
+            recovery_export.receive_export(
+                Session(b"x" * (recovery_export.MAX_REQUEST_BYTES + 1)),
+                {"product": "iPad2,5", "build": "13G36", "ecid": "0x123456789abc"},
+                "1" * 64, TARGET)
+        for state in ("running", "outcome_unknown"):
+            operation["state"] = state
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, "not the completed"):
+                recovery_export.receive_export(
+                    Session(raw),
+                    {"product": "iPad2,5", "build": "13G36", "ecid": "0x123456789abc"},
+                    "1" * 64, TARGET)
+
+    def test_driver_acknowledgement_rechecks_ecid_before_publish(self):
+        evidence = {"ticket_sha256": "3" * 64, "layout": {"planID": "2" * 64}}
+
+        class Session:
+            directory = self.dir
+            def __init__(self):
+                self.batches = []
+                self.commands = []
+            def sftp(self, batch, **options):
+                self.batches.append((batch, options))
+            def bounded(self, command, limit, label, timeout=20):
+                self.commands.append((command, limit, label, timeout))
+                return b""
+
+        session = Session()
+        recovery_export.acknowledge(
+            session, "b281f257-42fe-405c-b9b9-bb597a35c5a0", self.dir / "ticket.json",
+            evidence=evidence, target_ecid="0x123456789abc")
+        first = session.batches[0][0]
+        self.assertIn("chmod 600", first)
+        self.assertNotIn("rename", first)
+        command = session.commands[0][0]
+        self.assertIn("identity-bound 123456789abc", command)
+        self.assertIn("exec /bin/mv -f", command)
+        local = Path(shlex.split(first.splitlines()[0])[1])
+        receipt = json.loads(local.read_bytes())
+        self.assertEqual(receipt["ecid"], "0x123456789abc")
+        self.assertEqual(receipt["ticketSHA256"], "3" * 64)
+        self.assertEqual(receipt["recoveryPlanID"], "2" * 64)
 
     def test_release_allocate_and_grow_back_match_reference_headers(self):
         release = self.review(plain_ticket())

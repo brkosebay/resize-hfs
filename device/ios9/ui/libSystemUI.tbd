@@ -6,11 +6,11 @@ exports:
   - targets: [ armv7-ios ]
     symbols: [ ___fixunsdfdi, ___floatundidf, ___udivdi3, ___umoddi3,
                dyld_stub_binder, ___error, ___stack_chk_fail, ___stack_chk_guard,
-               __Block_object_assign, __NSConcreteStackBlock, __dispatch_main_q, _close,
+               __Block_object_assign, __NSConcreteStackBlock, __dispatch_main_q, _CC_SHA256, _close,
                _connect, _dispatch_async, _dispatch_get_global_queue, _dup2,
                _execve, _getpeereid, _getsockopt, _memchr,
                _memcmp, _memcpy, _memset, _perror,
-               _proc_pidpath, _fcntl, _fstat, _open, _read, _setsockopt, _shutdown,
+               _proc_pidpath, _fcntl, _fstat, _open, _read, _setsockopt, _shutdown, _snprintf,
                _socket, _strchr, _strcmp, _strlen,
                _strspn, _write ]
 ...

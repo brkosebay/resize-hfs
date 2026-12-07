@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 #import "Storage.h"
 #import "../device/ios9/data_resize.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <TargetConditionals.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -87,13 +90,41 @@ static NSString *diagnostic(NSData *data) {
         @"The storage helper returned unreadable data.";
 }
 
+static NSString *digest(NSData *data) {
+    unsigned char bytes[CC_SHA256_DIGEST_LENGTH];
+    if (!data || data.length > UINT32_MAX || !CC_SHA256(data.bytes, (CC_LONG)data.length, bytes)) return nil;
+    char text[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    for (unsigned i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) snprintf(text + i * 2, 3, "%02x",bytes[i]);
+    return [NSString stringWithUTF8String:text];
+}
+
+static NSString *recoveryPlanID(NSDictionary *ticket) {
+    if (![ticket isKindOfClass:[NSDictionary class]] ||
+        ![ticket[@"before"] isKindOfClass:[NSString class]] ||
+        ![ticket[@"after"] isKindOfClass:[NSString class]] ||
+        ![ticket[@"volumeIdentity"] isKindOfClass:[NSString class]] ||
+        ![ticket[@"filesystemBytes"] isKindOfClass:[NSNumber class]] ||
+        ![ticket[@"targetBytes"] isKindOfClass:[NSNumber class]]) return nil;
+    NSData *before = [[NSData alloc] initWithBase64EncodedString:ticket[@"before"] options:0];
+    NSData *after = [[NSData alloc] initWithBase64EncodedString:ticket[@"after"] options:0];
+    NSData *identity = [[NSData alloc] initWithBase64EncodedString:ticket[@"volumeIdentity"] options:0];
+    if (before.length != 4096 || after.length != 4096 || identity.length != 12) return nil;
+    static const unsigned char prefix[] = "resize-hfs/recovery/1";
+    NSMutableData *binding = [NSMutableData dataWithBytes:prefix length:sizeof(prefix)];
+    [binding appendData:before]; [binding appendData:after]; [binding appendData:identity];
+    uint64_t sizes[] = {CFSwapInt64HostToBig([ticket[@"filesystemBytes"] unsignedLongLongValue]),
+                        CFSwapInt64HostToBig([ticket[@"targetBytes"] unsignedLongLongValue])};
+    [binding appendBytes:sizes length:sizeof(sizes)];
+    return digest(binding);
+}
+
 @implementation RHService
 - (NSData *)read:(NSString *)command error:(NSError **)error {
 #if RH_USE_FIXTURE
     return [RHFixtureService read:command error:error];
 #else
     if ([command isEqual:@"headers"]) return call(@"layout-headers", error);
-    if ([command isEqual:@"inspect"]) return call(command, error);
+    if ([command isEqual:@"inspect"] || [command isEqual:@"identity"]) return call(command, error);
     if ([command isEqual:@"plan"]) command = @"plan 42949672960";
     return call([@"session " stringByAppendingString:command], error);
 #endif
@@ -229,8 +260,25 @@ static NSString *diagnostic(NSData *data) {
         if (error) *error = RHError(@"Prepare a valid recovery plan first.");
         return NO;
     }
+    id ticket = [NSJSONSerialization JSONObjectWithData:plan options:0 error:error];
+    NSDictionary *identity = [self json:@"identity" error:error];
+    if (![ticket isKindOfClass:[NSDictionary class]] || !identity ||
+        ![ticket[@"kind"] isEqual:@"resize-hfs.recovery.v1"] ||
+        ![ticket[@"product"] isEqual:identity[@"productType"]] ||
+        ![ticket[@"build"] isEqual:identity[@"buildVersion"]] ||
+        ![ticket[@"targetBytes"] isKindOfClass:[NSNumber class]] ||
+        ![identity[@"ecid"] isKindOfClass:[NSString class]]) {
+        if (error) *error = RHError(@"The recovery plan does not match this iPad.");
+        return NO;
+    }
     NSDictionary *request = @{
+        @"kind": @"resize-hfs.usb-export.v1",
+        @"schemaVersion": @1,
         @"requestID": [[[NSUUID UUID] UUIDString] lowercaseString],
+        @"product": ticket[@"product"],
+        @"build": ticket[@"build"],
+        @"ecid": identity[@"ecid"],
+        @"targetBytes": ticket[@"targetBytes"],
         @"plan": [plan base64EncodedStringWithOptions:0]
     };
     NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:error];
@@ -243,14 +291,32 @@ static NSString *diagnostic(NSData *data) {
     if (!data.length || data.length > 49152) return nil;
     id request = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     if (![request isKindOfClass:[NSDictionary class]] ||
-        ![request[@"requestID"] isKindOfClass:[NSString class]]) return nil;
+        ![request[@"kind"] isEqual:@"resize-hfs.usb-export.v1"] ||
+        ![request[@"schemaVersion"] isEqual:@1] ||
+        ![request[@"requestID"] isKindOfClass:[NSString class]] ||
+        ![request[@"product"] isKindOfClass:[NSString class]] ||
+        ![request[@"build"] isKindOfClass:[NSString class]] ||
+        ![request[@"ecid"] isKindOfClass:[NSString class]] ||
+        ![request[@"targetBytes"] isKindOfClass:[NSNumber class]]) return nil;
     NSData *plan = [NSData dataWithContentsOfURL:[self recoveryURL]];
     if (![request[@"plan"] isEqual:[plan base64EncodedStringWithOptions:0]]) return nil;
+    id ticket = [NSJSONSerialization JSONObjectWithData:plan options:0 error:NULL];
+    if (![ticket isKindOfClass:[NSDictionary class]] ||
+        ![request[@"product"] isEqual:ticket[@"product"]] ||
+        ![request[@"build"] isEqual:ticket[@"build"]] ||
+        ![request[@"targetBytes"] isEqual:ticket[@"targetBytes"]]) return nil;
 
     NSData *receipt = [NSData dataWithContentsOfFile:@"/var/run/resize-hfs-recovery-export.json"];
     if (receipt.length && receipt.length <= 4096) {
         id result = [NSJSONSerialization JSONObjectWithData:receipt options:0 error:NULL];
-        if ([result isKindOfClass:[NSDictionary class]] && [request[@"requestID"] isEqual:result[@"requestID"]] &&
+        NSString *ticketSHA256 = digest(plan), *planID = recoveryPlanID(ticket);
+        if ([result isKindOfClass:[NSDictionary class]] &&
+            [result[@"kind"] isEqual:@"resize-hfs.usb-export-receipt.v1"] &&
+            [result[@"schemaVersion"] isEqual:@1] &&
+            [request[@"requestID"] isEqual:result[@"requestID"]] &&
+            [request[@"ecid"] isEqual:result[@"ecid"]] &&
+            [ticketSHA256 isEqual:result[@"ticketSHA256"]] &&
+            [planID isEqual:result[@"recoveryPlanID"]] &&
             [result[@"path"] isKindOfClass:[NSString class]])
             return [NSString stringWithFormat:@"Copied to the Mac\n%@", result[@"path"]];
     }
