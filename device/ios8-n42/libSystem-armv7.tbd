@@ -1,0 +1,16 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets:         [ armv7-ios ]
+    symbols:         [ dyld_stub_binder, _CC_SHA256, ___error, ___stack_chk_fail, ___stack_chk_guard,
+                       ___stderrp, ___stdoutp, _close, _ffsctl, _fprintf, _fputs, _fstat, _fstatfs,
+                       _fsync, _geteuid, _ioctl, _lstat, _memchr, _memcmp, _memcpy, _memset, _open,
+                       _openat, _perror, _posix_spawn_file_actions_addclose,
+                       _posix_spawn_file_actions_addopen, _posix_spawn_file_actions_destroy,
+                       _posix_spawn_file_actions_init, _posix_spawnp, _pread, _printf, _putchar,
+                       _puts, _pwrite, _read, _setsid, _signal, _snprintf, _statfs, _strcmp, _strcpy,
+                       _strlen, _strncmp, _strspn, _strstr, _strtol, _strtoull, _sysctlbyname,
+                       _waitpid, _write ]
+...
