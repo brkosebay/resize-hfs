@@ -166,7 +166,7 @@ static const char *shrink_unavailable(const struct ctx *c, const struct receipt 
     if (c->state != N42_ORIGINAL) return "Data is not in its original layout.";
     if (!n42_target_ok(c->target, c->s.filesystem_bytes - c->s.free_bytes, &why)) return why;
     // hfs_truncatefs refuses ENOSPC when reclaimblks >= hfs_freeblks(hfsmp, 1).
-    uint64_t reclaim = (c->s.filesystem_bytes - c->target) / N42_BLOCK, free = c->s.free_bytes / N42_BLOCK;
+    uint64_t reclaim = (c->s.filesystem_bytes - c->target) / N42_BLOCK, free = c->s.avail_bytes / N42_BLOCK;
     if (reclaim >= free) return "The kernel would refuse: blocks to reclaim reach the free count.";
     return NULL;
 }
@@ -177,7 +177,7 @@ static int cmd_plan(struct ctx *c) {
         !observe(c)) return 0;
     const char *why = shrink_unavailable(c, &rs);
     uint64_t used = c->s.filesystem_bytes - c->s.free_bytes;
-    long long margin = (long long)(c->s.free_bytes / N42_BLOCK) -
+    long long margin = (long long)(c->s.avail_bytes / N42_BLOCK) -
         (long long)((c->s.filesystem_bytes > c->target ? c->s.filesystem_bytes - c->target : 0) / N42_BLOCK);
     printf("{\"schemaVersion\":1,\"device\":\"%s/%s\",\"state\":\"%s\",\"filesystemBytes\":%llu,"
            "\"usedBytes\":%llu,\"freeBytes\":%llu,\"providerBytes\":%llu,\"targetBytes\":%llu,"
@@ -254,20 +254,26 @@ static int release_once(struct ctx *c, const char *wanted) {
     int fd = create_intent(c->dir, release_journal, wanted);
     if (fd < 0) return errno == EEXIST;
     struct n42_release_io io;
-    ok = n42_stage_release(rewrite, &io);
+    int wfd = -1;
+    ok = n42_stage_release(rewrite, &io, &wfd);
+    // A failed commit locks out partition I/O (Data included), so these records
+    // may never land; the intent alone then marks the outcome unknown.
     if (!io.opened) {
         record_errno(fd, "refused open errno ", io.open_errno);
     } else if (!io.staged) {
         record_errno(fd, "refused write errno ", io.write_errno);
     } else {
         (void)record(fd, "staged\n");
-        if (!io.committed) record_errno(fd, "commit errno ", io.commit_errno);
+        if (io.written != 2 * N42_BLOCK) record_errno(fd, "short write errno ", io.write_errno);
+        else if (!io.committed) record_errno(fd, "commit errno ", io.commit_errno);
         else (void)record(fd, "committed\n");
     }
-    // Fresh reads: both physical copies must be the modelled header, and the
-    // fake GPT must now be generated from it.
+    // Fresh reads with the writer still open: both physical copies must be the
+    // modelled header, and the fake GPT must now be generated from it.
     ok = ok && n42_read_lwvm_pair(p, b) && !memcmp(p, after, N42_BLOCK) && !memcmp(b, after, N42_BLOCK) &&
-        n42_read_gpt(gpt) && n42_gpt_matches(gpt, after, &why) && record(fd, "verified\n");
+        n42_read_gpt(gpt) && n42_gpt_matches(gpt, after, &why);
+    n42_close_release(wfd, &io);
+    ok = ok && !io.close_errno && record(fd, "verified\n");
     if (close(fd)) ok = 0;
     return ok;
 }

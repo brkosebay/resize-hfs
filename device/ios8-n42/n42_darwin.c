@@ -139,6 +139,7 @@ int n42_read_snapshot(int mount_fd, struct n42_snapshot *s) {
         data.provider_bytes == data_after.provider_bytes;
     if (!ok) { fputs("Could not obtain stable N42 headers and mount geometry.\n", stderr); return 0; }
     s->free_bytes = after.f_bfree * (uint64_t)after.f_bsize;
+    s->avail_bytes = after.f_bavail * (uint64_t)after.f_bsize;
     return 1;
 }
 
@@ -164,18 +165,22 @@ int n42_probe_writer(int *open_errno) {
     return close(fd) == 0;
 }
 
-int n42_stage_release(const unsigned char rewrite[2 * N42_BLOCK], struct n42_release_io *io) {
+int n42_stage_release(const unsigned char rewrite[2 * N42_BLOCK], struct n42_release_io *io, int *out) {
     memset(io, 0, sizeof(*io));
+    *out = -1;
     int fd = open_raw("/dev/disk0s1", "/dev/rdisk0s1", O_RDWR | O_SHLOCK, NULL);
     if (fd < 0) { io->open_errno = errno ? errno : EIO; return 0; }
     io->opened = 1;
+    *out = fd;
     // One 8 KiB write covering fake-GPT blocks 1 and 2, so LwVM stages the header
     // and the entry array in a single locked call (0x80a76b7c).
     ssize_t n;
     do { n = pwrite(fd, rewrite, 2 * N42_BLOCK, N42_BLOCK); } while (n < 0 && errno == EINTR);
+    io->written = n;
     if (n != 2 * N42_BLOCK) {
         io->write_errno = n < 0 ? errno : EIO;
-        close(fd);
+        // Any byte accepted may have staged block 1: the outcome is unknown.
+        io->staged = n > 0;
         return 0;
     }
     io->staged = 1;
@@ -185,7 +190,12 @@ int n42_stage_release(const unsigned char rewrite[2 * N42_BLOCK], struct n42_rel
     do { n = pread(fd, block, sizeof(block), N42_SYSTEM_BEGIN); } while (n < 0 && errno == EINTR);
     if (n != N42_BLOCK) io->commit_errno = n < 0 ? errno : EIO;
     else io->committed = 1;
-    // Closing the writer makes IOMedia ask the GUID scheme to re-probe disk0s1.
-    if (close(fd)) io->close_errno = errno ? errno : EIO;
     return io->committed;
+}
+
+// Closing the writer makes IOMedia ask the GUID scheme to re-probe disk0s1
+// (0x8072dea8 -> requestProbe -> juxtaposeMediaObjects 0x80731d10, which
+// re-inits a same-base child in place; a mounted Data is never terminated).
+void n42_close_release(int fd, struct n42_release_io *io) {
+    if (fd >= 0 && close(fd)) io->close_errno = errno ? errno : EIO;
 }
