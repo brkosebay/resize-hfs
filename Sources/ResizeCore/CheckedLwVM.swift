@@ -12,6 +12,7 @@ public enum CheckedLwVMError: String, Error, CustomStringConvertible {
     case mapping = "Invalid or duplicate LwVM chunk mapping"
     case coverage = "LwVM partition chunk coverage is incomplete"
     case retention = "Invalid retained LwVM partition size"
+    case virtualLimit = "An LwVM partition ends past the virtual space iOS allows"
 
     public var description: String { rawValue }
 }
@@ -55,10 +56,10 @@ public struct CheckedLwVM {
         let mediaUUID = try Self.uuid(primary, at: 0x10)
 
         let size = header.mediaBytes
-        let shifted = (size - 1) >> 10
-        guard shifted > 0 && shifted <= UInt32.max else { throw CheckedLwVMError.geometry }
-        let chunk = UInt64(1) << (UInt64.bitWidth - shifted.leadingZeroBitCount)
-        guard chunk >= 8192 && size / chunk >= 2 else { throw CheckedLwVMError.geometry }
+        guard let chunk = Self.chunkBytes(mediaBytes: size), size / chunk >= 2 else {
+            throw CheckedLwVMError.geometry
+        }
+        let limit = Self.virtualEnd(mediaBytes: size, chunkBytes: chunk)
         let count = Int(header.partitionCount)
         var entries: [Partition] = []
         for index in 0..<count {
@@ -71,6 +72,7 @@ public struct CheckedLwVM {
             guard begin >= 4096 && end > begin && end <= size && begin % 4096 == 0 && end % 4096 == 0 else {
                 throw CheckedLwVMError.descriptor
             }
+            guard end <= limit else { throw CheckedLwVMError.virtualLimit }
             guard !entries.contains(where: { $0.begin < end && begin < $0.end }) else {
                 throw CheckedLwVMError.overlap
             }
@@ -112,17 +114,64 @@ public struct CheckedLwVM {
         self.freeSlots = free
     }
 
+    /// LwVM's chunk size for a medium: the smallest power of two that maps
+    /// the medium in 1024 chunks, at least 8 KiB.
+    public static func chunkBytes(mediaBytes: UInt64) -> UInt64? {
+        guard mediaBytes > 0 else { return nil }
+        let shifted = (mediaBytes - 1) >> 10
+        guard shifted > 0 && shifted <= UInt32.max else { return nil }
+        let chunk = UInt64(1) << (UInt64.bitWidth - shifted.leadingZeroBitCount)
+        return chunk >= 8192 ? chunk : nil
+    }
+
+    /// Where iOS lets a partition end in LwVM's virtual space: the medium's
+    /// whole chunks less eight, after the header reserve of two blocks and
+    /// 16 KiB. Read from iOS 8.4.1 (12H321) on the iPhone 5 (N42 kernelcache:
+    /// the geometry at 0x80a71afc, the header check at 0x80a71f30):
+    ///
+    ///     limit = ((media >> chunkShift) - 8) << chunkShift + 2 * block + 0x4000
+    ///
+    /// A header with any partition ending past it fails the check
+    /// ("LwVM::probe - header fails sanity checks") and iOS then waits for its
+    /// root device. Stock N42 Data ends exactly here (0x3b1006000). Virtual
+    /// ranges follow each other, so a new entry gets only the room between
+    /// the last partition's end and this limit, whatever is physically free.
+    /// LwVM blocks are 4096 bytes on every supported device.
+    public static func virtualEnd(mediaBytes: UInt64, chunkBytes: UInt64, blockBytes: UInt64 = 4096) -> UInt64 {
+        let chunks = mediaBytes / chunkBytes
+        guard chunks > 8 else { return 0 }
+        return (chunks - 8) * chunkBytes + 2 * blockBytes + 0x4000
+    }
+
+    /// `virtualEnd(mediaBytes:chunkBytes:)` for this medium.
+    public var virtualEnd: UInt64 { Self.virtualEnd(mediaBytes: mediaBytes, chunkBytes: chunkBytes) }
+
+    /// Virtual bytes iOS leaves for a new entry after the last partition.
+    public var virtualRoomBytes: UInt64 {
+        Self.room(before: virtualEnd, after: partitions.map(\.end).max()!)
+    }
+
     /// All physical free runs, longest first, then lowest physical address.
     public var freeRuns: [Run] { Self.runs(in: freeSlots) }
 
-    /// Runs an appended entry could address, capped by remaining virtual room.
+    /// Runs an appended entry could address, capped by the virtual room iOS allows.
     public var usableRuns: [Run] {
-        usableRuns(free: freeSlots, virtualEnd: partitions.map(\.end).max()!)
+        usableRuns(free: freeSlots, lastEnd: partitions.map(\.end).max()!)
     }
 
     /// Models releasing the logical suffix of one descriptor, preserving its start.
     /// The resulting runs are proposed space. The observed header stays intact.
     public func projectedUsableRuns(for number: Int, retainedBytes: UInt64) throws -> [Run] {
+        let (free, end) = try projectedRelease(for: number, retainedBytes: retainedBytes)
+        return usableRuns(free: free, lastEnd: end)
+    }
+
+    /// Virtual bytes iOS would leave for a new entry after that release.
+    public func projectedVirtualRoomBytes(for number: Int, retainedBytes: UInt64) throws -> UInt64 {
+        Self.room(before: virtualEnd, after: try projectedRelease(for: number, retainedBytes: retainedBytes).end)
+    }
+
+    private func projectedRelease(for number: Int, retainedBytes: UInt64) throws -> (free: Set<Int>, end: UInt64) {
         guard let entry = partitions.first(where: { $0.number == number }),
               retainedBytes > 0 && retainedBytes <= entry.bytes && retainedBytes % 4096 == 0 else {
             throw CheckedLwVMError.retention
@@ -130,11 +179,16 @@ public struct CheckedLwVM {
         let kept = Int((retainedBytes + chunkBytes - 1) / chunkBytes)
         let free = freeSlots.union(entry.physicalChunks.dropFirst(kept))
         let end = partitions.map { $0.number == number ? entry.begin + retainedBytes : $0.end }.max()!
-        return usableRuns(free: free, virtualEnd: end)
+        return (free, end)
     }
 
-    private func usableRuns(free: Set<Int>, virtualEnd: UInt64) -> [Run] {
-        let room = Int((mediaBytes - virtualEnd) / chunkBytes)
+    private static func room(before limit: UInt64, after end: UInt64) -> UInt64 {
+        limit > end ? limit - end : 0
+    }
+
+    /// Physical runs capped at the whole chunks of virtual room after `lastEnd`.
+    private func usableRuns(free: Set<Int>, lastEnd: UInt64) -> [Run] {
+        let room = Int(Self.room(before: virtualEnd, after: lastEnd) / chunkBytes)
         guard emptyDescriptorSlots > 0 && room > 0 else { return [] }
         return Self.runs(in: free).map { Run(firstChunk: $0.firstChunk, chunkCount: min(room, $0.chunkCount)) }
     }

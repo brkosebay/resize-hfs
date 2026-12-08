@@ -98,7 +98,8 @@ int main(int argc, char **argv) {
            (unsigned long long)s.filesystem_bytes, (unsigned long long)used,
            (unsigned long long)s.free_bytes, why ? why : "");
     if (st != N42_ORIGINAL) return 1;
-    // The 12H321 validator's limit: Data may end at 952 chunks after the GPT area.
+    // The fake GPT's last usable byte: 952 chunks after the GPT area. LwVM's own
+    // limit on partition ends is lower (N42_VIRTUAL_END, 945 chunks + 0x6000).
     uint64_t max = N42_FIRST_BYTE + (uint64_t)(N42_CHUNKS - 1) * N42_CHUNK_BYTES;
     unsigned char gpt[N42_GPT_BYTES];
     gpt_model(s.h.primary, max, gpt);
@@ -154,6 +155,10 @@ int main(int argc, char **argv) {
             }
         }
         printf("  newly freed chunks %u; longest run %u at %u\n", freed, best, best_first);
+        // A new entry starts at Data's end and must end by iOS's limit.
+        uint64_t room = (N42_VIRTUAL_END - (N42_DATA_BEGIN + target)) / N42_CHUNK_BYTES;
+        printf("  virtual room iOS allows: %llu chunks; installable run %llu chunks\n",
+               (unsigned long long)room, (unsigned long long)(room < best ? room : best));
         char name[64];
         snprintf(name, sizeof(name), "gpt-rewrite-%llu.bin", (unsigned long long)target);
         if (!save(argv[2], name, rewrite, sizeof(rewrite))) return 1;

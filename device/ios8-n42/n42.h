@@ -23,6 +23,11 @@
 #define N42_MIN_HEADROOM (UINT64_C(256) << 20)     // free bytes left in Data after the shrink
 #define N42_ID_LENGTH 64
 #define N42_GPT_BYTES (3u * N42_BLOCK)             // fake GPT blocks 0..2: PMBR, header, entries
+// Where 12H321's LwVM lets a partition end (geometry FUN_80a71afc, header check
+// FUN_80a71f30): whole chunks less eight, after the 2-block + 16 KiB reserve.
+// Stock Data ends exactly here; a header with an entry past it fails
+// "LwVM::probe - header fails sanity checks" and iOS waits for its root.
+#define N42_VIRTUAL_END ((uint64_t)(N42_CHUNKS - 8) * N42_CHUNK_BYTES + 2 * N42_BLOCK + 0x4000)
 
 // Physical metadata and the three Data HFSX header copies, as read from the device.
 struct n42_headers {

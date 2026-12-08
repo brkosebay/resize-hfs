@@ -61,7 +61,7 @@ public struct OrchardFreeSpace: Encodable {
         guard let run = largest, largestAddressableRunBytes >= minimumRootBytes else {
             let reason = disk.emptyDescriptorSlots == 0
                 ? "No empty descriptor is available for a Linux root."
-                : "No addressable contiguous free run meets the 8 GiB root minimum."
+                : "No contiguous free run inside the virtual room iOS allows meets the 8 GiB root minimum."
             installableRun = nil
             largestInstallableRunBytes = 0
             rootUnavailableReason = reason
@@ -135,6 +135,11 @@ public struct FixtureInspection: Encodable {
     public let bytesInsideDataBeyondFilesystem: UInt64
     public let chunkBytes: UInt64
     public let physicallyFreeBytes: UInt64
+    /// Where iOS lets an LwVM partition end (`CheckedLwVM.virtualEnd`).
+    public let virtualEndBytes: UInt64
+    /// Virtual bytes iOS allows for a new entry after the last partition. Free
+    /// runs are reported only up to this, whatever is physically free.
+    public let virtualRoomBytes: UInt64
     /// Physical bytes owned by Data in the optional baseline that are currently free.
     public let newlyReleasedBytes: UInt64?
     public let orchard: OrchardFreeSpace
@@ -148,6 +153,7 @@ public struct FixturePlan: Encodable {
     public let steps: [String]
     public let projectedDataPartitionBytes: UInt64?
     public let proposedChunkReleaseBytes: UInt64?
+    public let projectedVirtualRoomBytes: UInt64?
     public let projectedOrchard: OrchardFreeSpace?
     public let applyAvailable = false
     public let limitation: String
@@ -232,6 +238,7 @@ public struct ResizeFixture {
             filesystemReportedFreeBytes: hfs.reportedFreeBytes,
             dataPartitionBytes: data.bytes, bytesInsideDataBeyondFilesystem: data.bytes - hfs.declaredBytes,
             chunkBytes: disk.chunkBytes, physicallyFreeBytes: UInt64(disk.freeRuns.reduce(0) { $0 + $1.chunkCount }) * disk.chunkBytes,
+            virtualEndBytes: disk.virtualEnd, virtualRoomBytes: disk.virtualRoomBytes,
             newlyReleasedBytes: newlyReleased, orchard: OrchardFreeSpace(runs: disk.usableRuns, disk: disk))
         self.disk = disk
         self.data = data
@@ -257,8 +264,8 @@ public struct ResizeFixture {
             let next = disk.partitions.filter { $0.begin >= data.end }.min { $0.begin < $1.begin }
             if let next, target > next.begin - data.begin {
                 unavailable = "The requested Data range would overlap partition \(next.number) (\(next.name))."
-            } else if target > disk.mediaBytes - data.begin {
-                unavailable = "The requested Data range would exceed the medium."
+            } else if data.begin + target > disk.virtualEnd {
+                unavailable = "The requested Data range would end past byte \(disk.virtualEnd), the virtual limit iOS allows."
             } else {
                 unavailable = "Growth beyond Data requires expanding and verifying the provider before growing HFS."
             }
@@ -269,7 +276,8 @@ public struct ResizeFixture {
         }
         if let reason = unavailable {
             return FixturePlan(observed: inspection, requestedBytes: requestedBytes, alignedFilesystemBytes: target,
-                steps: [], projectedDataPartitionBytes: nil, proposedChunkReleaseBytes: nil, projectedOrchard: nil,
+                steps: [], projectedDataPartitionBytes: nil, proposedChunkReleaseBytes: nil,
+                projectedVirtualRoomBytes: nil, projectedOrchard: nil,
                 limitation: reason)
         }
 
@@ -287,6 +295,7 @@ public struct ResizeFixture {
             steps.append("verify_filesystem")
         }
         let runs = try disk.projectedUsableRuns(for: data.number, retainedBytes: retained)
+        let room = try disk.projectedVirtualRoomBytes(for: data.number, retainedBytes: retained)
         let limitation: String
         if steps.isEmpty {
             limitation = "The filesystem already matches the aligned request and Data has no whole trailing chunks to release."
@@ -297,6 +306,7 @@ public struct ResizeFixture {
         }
         return FixturePlan(observed: inspection, requestedBytes: requestedBytes, alignedFilesystemBytes: target,
             steps: steps, projectedDataPartitionBytes: retained, proposedChunkReleaseBytes: release * disk.chunkBytes,
+            projectedVirtualRoomBytes: room,
             projectedOrchard: OrchardFreeSpace(runs: runs, disk: disk), limitation: limitation)
     }
 }

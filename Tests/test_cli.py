@@ -30,7 +30,8 @@ class CLIContractTests(unittest.TestCase):
     def test_inspect_distinguishes_owned_tail_from_usable_space(self):
         cases = [
             ("p105-40gib", 60_701_716_480, 17_752_043_520, 0, 0),
-            ("p105-released", 40 << 30, 0, 265 * CHUNK_BYTES, 271 * CHUNK_BYTES),
+            # 271 chunks are free, but iOS lets only 264 whole chunks end by its limit.
+            ("p105-released", 40 << 30, 0, 265 * CHUNK_BYTES, 264 * CHUNK_BYTES),
         ]
         for name, partition, tail, newly_free, installable in cases:
             with self.subTest(layout=name):
@@ -76,7 +77,8 @@ class CLIContractTests(unittest.TestCase):
             self.assertEqual(report["alignedFilesystemBytes"], 40 << 30)
             self.assertEqual(report["observed"]["newlyReleasedBytes"], 0)
             self.assertEqual(report["proposedChunkReleaseBytes"], 265 * CHUNK_BYTES)
-            self.assertEqual(report["projectedOrchard"]["largestInstallableRunBytes"], 271 * CHUNK_BYTES)
+            self.assertEqual(report["projectedOrchard"]["largestInstallableRunBytes"], 264 * CHUNK_BYTES)
+            self.assertEqual(report["projectedVirtualRoomBytes"], 945 * CHUNK_BYTES + 0x6000 - (2_716_164_096 + (40 << 30)))
             self.assertNotIn("shrink_filesystem", report["steps"])
             self.assertFalse(report["applyAvailable"])
             self.assertTrue(report["limitation"])

@@ -31,8 +31,17 @@ final class CheckedLwVMTests: XCTestCase {
         XCTAssertEqual(before.chunkBytes, 64 << 20)
         XCTAssertEqual(before.partitions[1].bytes, 60_701_716_480)
         XCTAssertEqual(after.partitions[1].bytes, 40 << 30)
-        XCTAssertEqual(before.usableRuns, [Run(firstChunk: 947, chunkCount: 6)])
-        XCTAssertEqual(after.usableRuns, [Run(firstChunk: 682, chunkCount: 271)])
+        // System + Data fill 945 chunks, as on N42. The synthetic fixture starts System at
+        // 0x1000, not 0x6000, so Data ends 0x5000 before the limit: the six free chunks are
+        // physically free but no new entry can address them.
+        XCTAssertEqual(before.virtualEnd, 945 * (64 << 20) + 0x6000)
+        XCTAssertEqual(before.virtualRoomBytes, 0x5000)
+        XCTAssertEqual(before.freeRuns, [Run(firstChunk: 947, chunkCount: 6)])
+        XCTAssertEqual(before.usableRuns, [])
+        // 271 chunks are physically free, but only 264 whole chunks fit before the limit.
+        XCTAssertEqual(after.virtualRoomBytes, before.virtualEnd - after.partitions[1].end)
+        XCTAssertEqual(after.freeRuns, [Run(firstChunk: 682, chunkCount: 271)])
+        XCTAssertEqual(after.usableRuns, [Run(firstChunk: 682, chunkCount: 264)])
         XCTAssertEqual(try before.projectedUsableRuns(for: 2, retainedBytes: 40 << 30), after.usableRuns)
         XCTAssertEqual(before.emptyDescriptorSlots, 6)
     }
@@ -55,8 +64,9 @@ final class CheckedLwVMTests: XCTestCase {
 
     func testVirtualRoomAndOccupiedNextDescriptorLimitPhysicalFreeSpace() throws {
         let original = try header("p105-released")
+        let limit = try CheckedLwVM(primary: original, backup: original).virtualEnd
         let reducedRoom = edit(original) { bytes in
-            let end: UInt64 = 64_000_000_000 - (64 << 20)
+            let end = limit - (64 << 20)
             put(end - (40 << 30), at: 0x280 + 32, width: 8, in: &bytes)
             put(end, at: 0x280 + 40, width: 8, in: &bytes)
         }
@@ -78,8 +88,9 @@ final class CheckedLwVMTests: XCTestCase {
         XCTAssertNil(oneEntry.bootAndRoot)
         XCTAssertTrue(oneEntry.bootAndRootUnavailableReason!.contains("two consecutive empty descriptors"))
 
+        let limit = try CheckedLwVM(primary: original, backup: original).virtualEnd
         let onlyRootFits = edit(original) { bytes in
-            let end: UInt64 = 64_000_000_000 - (8 << 30)
+            let end = limit - (8 << 30)
             put(end - (40 << 30), at: 0x280 + 32, width: 8, in: &bytes)
             put(end, at: 0x280 + 40, width: 8, in: &bytes)
         }

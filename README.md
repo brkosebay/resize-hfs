@@ -152,16 +152,23 @@ in whole physical chunks have moved from Data ownership to free space.
 | Data partition | 60,701,716,480 B | 42,949,672,960 B |
 | Inside Data beyond the filesystem | 17,752,043,520 B | 0 B |
 | Newly free in whole chunks since baseline | 0 B | 17,783,848,960 B |
-| Largest contiguous free run eligible for Orchard root | 0 B | 18,186,502,144 B |
+| Largest contiguous free run eligible for Orchard root | 0 B | 17,716,740,096 B |
 
 `plan --fixture` takes the desired **filesystem** size in bytes, KiB, MiB or GiB and
 rounds it down to an HFS allocation block. On the first fixture, the filesystem
 already matches the request. The plan calls for verifying it before releasing
 the Data tail. The original last chunk was only partly occupied. Releasing
 265 whole 64 MiB chunks would join six already-free chunks, producing the
-271-chunk run observed in the second fixture. The USB installer can use the
-first eight chunks for a 512 MiB XBOOTLDR partition, leaving 17,649,631,232 B
-for root starting at chunk 690.
+271-chunk run observed in the second fixture. iOS lets a partition end no
+further than the medium's whole chunks less eight, plus a 0x6000-byte header
+reserve (iOS 8.4.1 LwVM, N42 kernelcache: geometry 0x80a71afc, header check
+0x80a71f30; a header past it fails "LwVM::probe - header fails sanity checks").
+Virtual ranges follow each other, so a new entry gets only the room between
+Data's end and that limit: 264 whole chunks, not 271. resize-hfs refuses
+headers with a partition past the limit and reports free runs capped at the
+room (`virtualRoomBytes`). The USB installer can use the first eight chunks
+for a 512 MiB XBOOTLDR partition, leaving 17,179,869,184 B for root starting at
+chunk 690.
 
 Both commands default to text and accept `--json`. In a JSON fixture plan, `observed`
 describes the input and `projectedOrchard` describes space the proposed layout
