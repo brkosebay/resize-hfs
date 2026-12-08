@@ -24,7 +24,7 @@ iOS 8 accepts only SHA-1 code directories, so the build signs with
 | `release-plan --data-size SIZE` | nothing | Release plan ID, the fake-GPT rewrite and the expected LwVM header (SHA-256, changed bytes) |
 | `effaceable` | nothing | AppleEffaceableStorage geometry and generation (GroupCount, Generation, GroupIndex, IsFormatted) and disk0's class; `releaseSafe` needs at least 2 groups and a plain IOMedia disk0 |
 | `release-probe` | nothing (open/close) | Shared-lock writer open of `/dev/rdisk0s1` and close; tells whether the live release is admitted |
-| `release --data-size SIZE PLAN_ID` | LwVM header pair and the effaceable `LwVM` locker (both by iOS's own drivers) | Refuses unless `effaceable` is release-safe; lowers Data's last LBA in the fake GPT; LwVM commits it on the next partition read; checks both header copies and that the effaceable generation rose by exactly one. Run with `n42tool unmapguard on` |
+| `release --data-size SIZE PLAN_ID` | LwVM header pair and the effaceable `LwVM` locker (both by iOS's own drivers) | Refuses unless `effaceable` is release-safe; lowers Data's last LBA in the fake GPT; LwVM commits it on the next partition read; checks both header copies and that the effaceable generation rose (normally by one). Run with `n42tool unmapguard on` |
 | `verify-release --data-size SIZE PLAN_ID` | nothing | Physical pair equals the modelled header |
 | `status` | nothing | Both journals |
 

@@ -23,3 +23,9 @@ program-once NAND, cutting power (torn and clean) and failing I/O at every devic
 mutation of an `LwVM` locker re-store, then applies the boot scan's
 highest-generation rule. It reports whether the `LwVM`, `BAG1` and `Dkey` lockers
 survive each case.
+
+`emulate_commit.py --roundtrip KERNELCACHE.bin CAPTURE/l0.bin OUT/gpt-rewrite-3221225472.bin`
+runs the commit with the shipped key copy and `_setEffaceableKeys`, then the shipped
+`_loadPartitionKeys`/`_getEffaceableKeys` on the rebuilt partitions (AES and the
+effaceable store mocked consistently), and checks that the new Data partition gets
+the same key back.
