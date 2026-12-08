@@ -20,7 +20,7 @@ for unit in "$src/n42_layout.c" "$src/n42_darwin.c" "$src/n42_cli.c" \
 done
 bin="$build/resize-hfs-n42.tmp"
 xcrun clang -target armv7-apple-ios8.0 -isysroot "$sdk" -nostdlib "$@" \
-    "$src/libSystem-armv7.tbd" "$src/../ios9/IOKit-armv7.tbd" "$src/../ios9/CoreFoundation-armv7.tbd" -o "$bin"
+    "$src/libSystem-armv7.tbd" "$src/IOKit-armv7.tbd" "$src/CoreFoundation-armv7.tbd" -o "$bin"
 ldid -Hsha1 -Ica.resize-hfs.n42 -S "$bin"
 # Every import must come from libSystem, IOKit or CoreFoundation as iOS 8 ships them.
 otool -L "$bin"
