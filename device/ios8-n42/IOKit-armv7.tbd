@@ -5,6 +5,7 @@ install-name:    '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit'
 exports:
   - targets:         [ armv7-ios ]
     symbols:         [ _IOBSDNameMatching, _IOObjectConformsTo, _IOObjectGetClass, _IOObjectRelease,
-                       _IORegistryEntryCreateCFProperty, _IORegistryEntryGetRegistryEntryID,
+                       _IORegistryEntryCreateCFProperty, _IORegistryEntryFromPath,
+                       _IORegistryEntryGetRegistryEntryID,
                        _IOServiceGetMatchingService, _IOServiceMatching ]
 ...
