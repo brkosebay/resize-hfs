@@ -13,6 +13,12 @@ static const unsigned char lwvm_magic[16] = {
 static const unsigned char hfs_type[16] = {
     0x48,0x46,0x53,0x00,0x00,0x00,0x11,0xaa,0xaa,0x11,0x00,0x30,0x65,0x43,0xec,0xac
 };
+static const unsigned char xbootldr_type[16] = {
+    0xbc,0x13,0xc2,0xff,0x59,0xe6,0x42,0x62,0xa3,0x52,0xb2,0x75,0xfd,0x6f,0x71,0x72
+};
+static const unsigned char linux_type[16] = {
+    0x0f,0xc6,0x3d,0xaf,0x84,0x83,0x47,0x72,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4
+};
 
 uint64_t n42_le(const unsigned char *p, size_t n) {
     uint64_t v = 0;
@@ -50,9 +56,9 @@ static int fail(const char **why, const char *text) {
     return 0;
 }
 
-static int descriptor(const unsigned char *p, const char *name, uint64_t begin, uint64_t bytes,
-                      uint64_t attributes) {
-    if (memcmp(p, hfs_type, 16) || !memcmp(p + 16, (unsigned char[16]){0}, 16) ||
+static int descriptor(const unsigned char *p, const unsigned char type[16], const char *name,
+                      uint64_t begin, uint64_t bytes, uint64_t attributes) {
+    if (memcmp(p, type, 16) || !memcmp(p + 16, (unsigned char[16]){0}, 16) ||
         n42_le(p + 32, 8) != begin || n42_le(p + 40, 8) != begin + bytes ||
         n42_le(p + 48, 8) != attributes) return 0;
     size_t count = strlen(name);
@@ -71,24 +77,43 @@ static unsigned chunks_for(uint64_t bytes) {
     return (unsigned)((bytes + N42_CHUNK_BYTES - 1) / N42_CHUNK_BYTES);
 }
 
-int n42_lwvm_valid(const unsigned char h[N42_BLOCK], uint64_t data_bytes, const char **why) {
+static int lwvm_valid(const unsigned char h[N42_BLOCK], uint64_t data_bytes, unsigned partitions,
+                      const char **why) {
     if (memcmp(h, lwvm_magic, 16)) return fail(why, "LwVM magic differs");
     if (!memcmp(h + 16, (unsigned char[16]){0}, 16)) return fail(why, "LwVM GUID is zero");
     if (n42_le(h + 32, 8) != N42_MEDIA_BYTES) return fail(why, "LwVM media size differs");
-    if (n42_le(h + 40, 4) != 2) return fail(why, "LwVM partition count is not 2");
+    if (n42_le(h + 40, 4) != partitions) return fail(why, "Unsupported LwVM partition count");
     if (n42_le(h + 44, 4) != n42_lwvm_crc(h)) return fail(why, "LwVM CRC differs");
     for (size_t i = 48; i < 0x200; ++i) if (h[i]) return fail(why, "LwVM reserved bytes are set");
-    for (size_t i = 0x300; i < 0x800; ++i) if (h[i]) return fail(why, "LwVM bytes after entry 2 are set");
+    for (size_t i = 0x200 + 0x80 * partitions; i < 0x800; ++i)
+        if (h[i]) return fail(why, "LwVM bytes after the last entry are set");
     const unsigned char *system = h + 0x200, *data = h + 0x280;
-    if (!descriptor(system, "System", N42_SYSTEM_BEGIN, N42_SYSTEM_BYTES, 0))
+    if (!descriptor(system, hfs_type, "System", N42_SYSTEM_BEGIN, N42_SYSTEM_BYTES, 0))
         return fail(why, "System entry differs from the N42 profile");
-    if (!descriptor(data, "Data", N42_DATA_BEGIN, data_bytes, N42_DATA_ATTRIBUTES))
+    if (data_bytes > N42_DATA_BYTES ||
+        !descriptor(data, hfs_type, "Data", N42_DATA_BEGIN, data_bytes, N42_DATA_ATTRIBUTES))
         return fail(why, "Data entry differs from the expected size or identity");
-    if (!memcmp(system + 16, data + 16, 16)) return fail(why, "System and Data share a GUID");
-    if (n42_le(system + 40, 8) > N42_VIRTUAL_END || n42_le(data + 40, 8) > N42_VIRTUAL_END)
-        return fail(why, "An LwVM entry ends past the virtual limit iOS allows");
-    unsigned char seen[2][1024] = {{0}};
-    unsigned need[2] = {chunks_for(N42_SYSTEM_BYTES), chunks_for(data_bytes)}, count[2] = {0, 0};
+    unsigned need[4] = {chunks_for(N42_SYSTEM_BYTES), chunks_for(data_bytes), 0, 0};
+    if (partitions == 4) {
+        const unsigned char *boot = h + 0x300, *linux = h + 0x380;
+        const uint64_t boot_bytes = UINT64_C(512) << 20;
+        uint64_t boot_begin = N42_DATA_BEGIN + data_bytes, linux_begin = boot_begin + boot_bytes;
+        uint64_t linux_end = n42_le(linux + 40, 8);
+        if (data_bytes < N42_MIN_TARGET || data_bytes % N42_CHUNK_BYTES ||
+            linux_end <= linux_begin || linux_end > N42_VIRTUAL_END ||
+            (linux_end - linux_begin) % N42_CHUNK_BYTES ||
+            !descriptor(boot, xbootldr_type, "Boot", boot_begin, boot_bytes, 0) ||
+            !descriptor(linux, linux_type, "Linux", linux_begin, linux_end - linux_begin, 0))
+            return fail(why, "LwVM Boot and Linux entries differ from the Orchard layout");
+        need[2] = chunks_for(boot_bytes);
+        need[3] = chunks_for(linux_end - linux_begin);
+    }
+    for (unsigned i = 1; i < partitions; ++i)
+        for (unsigned j = 0; j < i; ++j)
+            if (!memcmp(system + 0x80 * i + 16, system + 0x80 * j + 16, 16))
+                return fail(why, "LwVM entries share a GUID");
+    unsigned char seen[4][1024] = {{0}};
+    unsigned count[4] = {0}, first[4] = {0};
     for (unsigned slot = 0; slot < 1024; ++slot) {
         unsigned w = (unsigned)n42_le(h + 0x800 + 2*slot, 2);
         if (slot == 0) {
@@ -97,14 +122,25 @@ int n42_lwvm_valid(const unsigned char h[N42_BLOCK], uint64_t data_bytes, const 
             if (w != 0xf3ff) return fail(why, "A slot past the medium is in use");
         } else if (w != 0xf111) {
             unsigned owner = w >> 12, logical = w & 0x3ff;
-            if (owner > 1 || (w & 0xc00) || logical >= need[owner] || seen[owner][logical])
+            if (owner >= partitions || (w & 0xc00) || logical >= need[owner] || seen[owner][logical])
                 return fail(why, "Chunk map has a foreign, out-of-range or duplicate cell");
+            // Orchard allocates each of Boot and Linux as one ordered physical run.
+            if (owner >= 2) {
+                if (!count[owner]) first[owner] = slot;
+                if (slot != first[owner] + logical)
+                    return fail(why, "Boot or Linux chunks are not in one ordered run");
+            }
             seen[owner][logical] = 1;
             ++count[owner];
         }
     }
-    if (count[0] != need[0] || count[1] != need[1]) return fail(why, "Chunk map misses chunks");
+    for (unsigned i = 0; i < partitions; ++i)
+        if (count[i] != need[i]) return fail(why, "Chunk map misses chunks");
     return 1;
+}
+
+int n42_lwvm_valid(const unsigned char h[N42_BLOCK], uint64_t data_bytes, const char **why) {
+    return lwvm_valid(h, data_bytes, 2, why);
 }
 
 static int hfs_copy(const unsigned char *c, const unsigned char *primary, uint64_t fs_bytes) {
@@ -116,11 +152,12 @@ static int hfs_copy(const unsigned char *c, const unsigned char *primary, uint64
         !memcmp(c + 16, primary + 16, 4) && !memcmp(c + 104, primary + 104, 8);
 }
 
-enum n42_state n42_check(const struct n42_snapshot *s, uint64_t target, const char **why) {
+static enum n42_state check(const struct n42_snapshot *s, uint64_t target, unsigned partitions,
+                            const char **why) {
     const struct n42_headers *h = &s->h;
     if (memcmp(h->primary, h->backup, N42_BLOCK)) return (enum n42_state)fail(why, "LwVM copies differ");
     uint64_t lwvm_data = n42_lwvm_data_bytes(h->primary);
-    if (!n42_lwvm_valid(h->primary, lwvm_data, why)) return N42_INVALID;
+    if (!lwvm_valid(h->primary, lwvm_data, partitions, why)) return N42_INVALID;
     if (!memcmp(h->hfs + 104, (unsigned char[8]){0}, 8)) return (enum n42_state)fail(why, "No HFSX volume identity");
     const unsigned char *copies[] = {h->hfs, h->fs_alternate, h->provider_alternate};
     for (int i = 0; i < 3; ++i) {
@@ -128,6 +165,11 @@ enum n42_state n42_check(const struct n42_snapshot *s, uint64_t target, const ch
             return (enum n42_state)fail(why, "HFSX header copies differ from the mounted geometry");
     }
     if (s->free_bytes > s->filesystem_bytes) return (enum n42_state)fail(why, "Free count exceeds size");
+    if (partitions == 4) {
+        if (lwvm_data == s->filesystem_bytes && lwvm_data == s->provider_bytes &&
+            (!target || lwvm_data == target)) return N42_RELEASED;
+        return (enum n42_state)fail(why, "Installed Data size differs from the filesystem, provider or target");
+    }
     // The partition IOMedia keeps its boot-time size until the GUID scheme re-probes.
     if (s->provider_bytes != lwvm_data && s->provider_bytes != N42_DATA_BYTES)
         return (enum n42_state)fail(why, "Data IOMedia size matches neither LwVM nor the original");
@@ -139,6 +181,15 @@ enum n42_state n42_check(const struct n42_snapshot *s, uint64_t target, const ch
         s->provider_bytes == N42_DATA_BYTES) return N42_SHRUNK;
     if (target && lwvm_data == target && s->filesystem_bytes == target) return N42_RELEASED;
     return (enum n42_state)fail(why, "Layout is outside the original, shrunk and released states for this target");
+}
+
+enum n42_state n42_check(const struct n42_snapshot *s, uint64_t target, const char **why) {
+    return check(s, target, 2, why);
+}
+
+enum n42_state n42_check_plan(const struct n42_snapshot *s, uint64_t target, const char **why) {
+    unsigned partitions = n42_le(s->h.primary + 40, 4) == 4 ? 4 : 2;
+    return check(s, target, partitions, why);
 }
 
 int n42_target_ok(uint64_t target, uint64_t used, const char **why) {

@@ -56,6 +56,8 @@ int n42_lwvm_valid(const unsigned char header[N42_BLOCK], uint64_t data_bytes, c
 uint64_t n42_lwvm_data_bytes(const unsigned char header[N42_BLOCK]);
 // Whole snapshot: pair equal, header valid, HFS copies consistent. Returns the state.
 enum n42_state n42_check(const struct n42_snapshot *s, uint64_t target, const char **why);
+// The read-only plan also recognises a released layout with Orchard's Boot and Linux entries.
+enum n42_state n42_check_plan(const struct n42_snapshot *s, uint64_t target, const char **why);
 
 int n42_target_ok(uint64_t target, uint64_t used_bytes, const char **why);
 void n42_sha256_hex(const void *bytes, size_t size, char hex[N42_ID_LENGTH + 1]);

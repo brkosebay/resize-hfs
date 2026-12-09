@@ -18,7 +18,7 @@ iOS 8 accepts only SHA-1 code directories, so the build signs with
 | `inspect` | nothing | Mounted geometry plus block size/count of `rdisk0`, `rdisk0s1`, `rdisk0s1s1`, `rdisk0s1s2` |
 | `headers` | nothing | Binary to stdout: LwVM primary + backup (4 KiB each), Data HFSX primary, filesystem-end and provider-end headers (512 B each), fake GPT blocks 0..2 (12 KiB) |
 | `gpt` | nothing | Compares the fake GPT that LwVM synthesises on `disk0s1` with the model built from the physical LwVM header |
-| `plan --data-size SIZE` | nothing | State (original / shrunk / released), kernel ENOSPC precheck margin, plan IDs |
+| `plan --data-size SIZE` | nothing | State (original / shrunk / released), kernel ENOSPC precheck margin, plan IDs. An existing Orchard Boot and Linux layout reports `released` with both operations unavailable. |
 | `shrink --data-size SIZE PLAN_ID` | Data HFSX via `ffsctl(HFSIOC_RESIZE_VOLUME)` | One request, journaled in `.resize-hfs-n42-shrink-v1`, run by a detached worker |
 | `verify-shrink --data-size SIZE PLAN_ID` | nothing | Journal plus fresh header and mount checks |
 | `release-plan --data-size SIZE` | nothing | Release plan ID, the fake-GPT rewrite and the expected LwVM header (SHA-256, changed bytes) |
@@ -33,3 +33,5 @@ that leaves at least 256 MiB free in Data.
 
 Each write command records a durable intent before the device call and never
 retries. An existing journal blocks a second request until it is inspected.
+
+Run the saved-header layout tests on the Mac with `sh device/ios8-n42/test.sh`.

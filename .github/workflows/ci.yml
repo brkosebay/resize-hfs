@@ -45,6 +45,7 @@ jobs:
           RESIZE_HFS_BIN: .build/debug/resize-hfs
           ORCHARD_TOOLS_FIXTURES: .build/orchard-tools/crates/formats/tests/data
       - run: python -m unittest discover -s lab/tests -v
+      - run: sh device/ios8-n42/test.sh
       - name: Compile the guarded macOS helper
         run: xcrun clang -std=c11 -Wall -Wextra -Werror -O2 -framework CoreFoundation lab/image_fsctl.c -o /tmp/resize-hfs-image-helper
       - name: Build and audit the iOS 9 readers

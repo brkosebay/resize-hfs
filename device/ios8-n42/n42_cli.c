@@ -145,10 +145,10 @@ struct ctx {
     char shrink_id[N42_ID_LENGTH + 1], release_id[N42_ID_LENGTH + 1];
 };
 
-static int observe(struct ctx *c) {
+static int observe(struct ctx *c, int for_plan) {
     c->why = NULL;
     if (!n42_read_snapshot(c->mount_fd, &c->s)) return 0;
-    c->state = n42_check(&c->s, c->target, &c->why);
+    c->state = for_plan ? n42_check_plan(&c->s, c->target, &c->why) : n42_check(&c->s, c->target, &c->why);
     if (c->state == N42_INVALID) { fprintf(stderr, "%s.\n", c->why); return 0; }
     n42_plan_id("shrink", c->s.h.primary, c->s.h.hfs, c->target, c->shrink_id);
     n42_plan_id("release", c->s.h.primary, c->s.h.hfs, c->target, c->release_id);
@@ -174,7 +174,7 @@ static const char *shrink_unavailable(const struct ctx *c, const struct receipt 
 static int cmd_plan(struct ctx *c) {
     struct receipt rs, rr;
     if (!read_receipt(c->dir, shrink_journal, &rs) || !read_receipt(c->dir, release_journal, &rr) ||
-        !observe(c)) return 0;
+        !observe(c, 1)) return 0;
     const char *why = shrink_unavailable(c, &rs);
     uint64_t used = c->s.filesystem_bytes - c->s.free_bytes;
     long long margin = (long long)(c->s.avail_bytes / N42_BLOCK) -
@@ -198,7 +198,7 @@ static int cmd_plan(struct ctx *c) {
 
 static int shrink_once(struct ctx *c, const char *wanted) {
     struct receipt none = {{0}, "", 0};
-    if (!observe(c) || strcmp(wanted, c->shrink_id) || shrink_unavailable(c, &none)) return 0;
+    if (!observe(c, 0) || strcmp(wanted, c->shrink_id) || shrink_unavailable(c, &none)) return 0;
     int fd = create_intent(c->dir, shrink_journal, wanted);
     if (fd < 0) return errno == EEXIST;
     int ok;
@@ -207,7 +207,7 @@ static int shrink_once(struct ctx *c, const char *wanted) {
         record_errno(fd, "errno ", errno);
         ok = 0;
     } else {
-        ok = record(fd, "returned\n") && observe(c) && c->state == N42_SHRUNK &&
+        ok = record(fd, "returned\n") && observe(c, 0) && c->state == N42_SHRUNK &&
             !strcmp(c->shrink_id, wanted) && record(fd, "verified\n");
     }
     if (close(fd)) ok = 0;
@@ -235,7 +235,7 @@ static int spawn_worker(char *exe, char **env, char *const args[], int close1, i
 
 static int release_once(struct ctx *c, const char *wanted) {
     struct receipt rs;
-    if (!observe(c) || c->state != N42_SHRUNK || strcmp(wanted, c->release_id) ||
+    if (!observe(c, 0) || c->state != N42_SHRUNK || strcmp(wanted, c->release_id) ||
         !read_receipt(c->dir, shrink_journal, &rs) || strcmp(rs.state, "verified")) return 0;
     unsigned char gpt[N42_GPT_BYTES], rewrite[2 * N42_BLOCK], after[N42_BLOCK];
     unsigned char p[N42_BLOCK], b[N42_BLOCK];
@@ -325,7 +325,7 @@ static int cmd_verify(struct ctx *c, const char *step, const char *wanted) {
 
 static int cmd_gpt(struct ctx *c, int with_release) {
     unsigned char gpt[N42_GPT_BYTES], rewrite[2 * N42_BLOCK], after[N42_BLOCK];
-    if (!observe(c) || !n42_read_gpt(gpt)) return 0;
+    if (!observe(c, 0) || !n42_read_gpt(gpt)) return 0;
     const char *why = NULL;
     int match = n42_gpt_matches(gpt, c->s.h.primary, &why);
     printf("{\"schemaVersion\":1,\"state\":\"%s\",\"gptMatchesLwvm\":%s,\"reason\":\"%s\",",
@@ -449,7 +449,7 @@ int main(int argc, char **argv, char **env) {
                     print_receipt(is_shrink ? "shrink" : "release", &r);
                     puts("");
                     ok = !strcmp(r.id, id) && !strcmp(r.state, "verified");
-                } else if (observe(&c)) {
+                } else if (observe(&c, 0)) {
                     struct receipt rs;
                     const char *why = is_shrink ? shrink_unavailable(&c, &r) :
                         (c.state != N42_SHRUNK ? "Data is not in the shrunk layout." :

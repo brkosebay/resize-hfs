@@ -1,4 +1,13 @@
-# Synthetic P105 fixtures
+# Saved-header fixtures
+
+## N42
+
+`n42/installed.bin` and `n42/released.bin` preserve the geometry and chunk
+maps of captured iPhone 5 LwVM headers. Both have a 3 GiB Data partition.
+The installed header also has Orchard's Boot and Linux entries. Disk and
+partition GUIDs are synthetic. Run the tests with `sh device/ios8-n42/test.sh`.
+
+## Synthetic P105 fixtures
 
 The bundles contain 512-byte Data HFSX header extracts and 4 KiB LwVM
 headers. The volume size, media size, partition sizes and physical chunk
